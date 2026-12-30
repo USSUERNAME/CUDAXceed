@@ -1074,6 +1074,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
     return slot_seq_len_[static_cast<size_t>(slot_id)];
   }
   int max_logit_rows() const override { return logit_row_cap_; }
+  int max_eval_batch_tokens() const override { return std::min(kMaxBatchTokens, max_batch_); }
   int device() const override { return ranks_[0].dev; }
   bool uses_int8_kv() const override { return kv_int8_; }
   bool uses_fp4_kv() const override { return kv_fp4_; }

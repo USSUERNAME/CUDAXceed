@@ -433,6 +433,8 @@ class HybridDenseEngine {
 
   // Maximum resident GPU logit rows available after `evaluate_batch(..., keep_device_logits=true)`.
   int max_logit_rows() const;
+  // Maximum total verification/decode tokens accepted by a single `evaluate_batch()` call on this backend.
+  int max_eval_batch_tokens() const;
 
   // Query GPU softmax probabilities for an arbitrary contiguous slice `[row_offset .. row_offset + M)` of resident `d_logits_`.
   void query_gpu_tree_probs_offset(int row_offset, int M, float temperature, float min_p,

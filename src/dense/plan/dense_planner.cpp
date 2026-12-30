@@ -694,15 +694,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     validate_xq_kv_options(m, opts, /*is_tp=*/true, "dense_planner");
   }
   // GGUF TP=2/4 (`tp2_engine.cu`) supports FP16 and INT8 KV only (FP4/Q4 KV is supported on single-GPU,
-  // Pipeline Parallelism `--pp`, and FITQ TP=2). Coerce to INT8 BEFORE VRAM budgeting so planner estimates,
-  // `--ctx auto`, paged KV pool sizing, and `tp2_engine.cu` runtime allocation strictly agree.
-  double eff_elem_bytes = elem_bytes;
+  // Pipeline Parallelism `--pp`, and FITQ TP=2). Reject explicit FP4/Q4 requests fail-closed so the
+  // planner, `--ctx auto`, paged KV pool sizing, and `tp2_engine.cu` runtime allocation never disagree.
   if (!m.is_fitq_container() && active_tp > 1 && (p.opts.kv_fp4 || p.opts.kv_q4_fwht)) {
-    p.opts.kv_fp4 = false;
-    p.opts.kv_q4_fwht = false;
-    p.opts.kv_fp8_or_q8 = true;
-    eff_elem_bytes = 1.03125;
+    vx::fail("dense_planner: --kv-fp4/--kv-q4 is not supported on GGUF TP={} "
+             "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+             active_tp);
   }
+  const double eff_elem_bytes = elem_bytes;
   if (active_tp > 1) {
     if (opts.tp_link_mode == TpLinkMode::Host) {
       p.tp_nvlink = false;
@@ -733,10 +732,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // 2. Exact per-layer KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend / Tp2Engine allocations.
   uint64_t kv_opt = 0;
   uint64_t kv_naive = 0;
+  const bool gguf_tp = (!m.is_fitq_container() && active_tp > 1);
   if (slots > 1 && eff_pool_tokens > 0) {
     const int pool_toks = std::max(ctx, eff_pool_tokens);
     p.paged_kv_global_blocks = (pool_toks + 15) / 16;
-    p.paged_kv_swa_blocks = (pool_toks + 15) / 16;
+    p.paged_kv_swa_blocks = gguf_tp ? 0 : ((pool_toks + 15) / 16);
     p.kv_pool_tokens = pool_toks;
   } else {
     p.kv_pool_tokens = ctx * slots;
@@ -747,7 +747,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull * static_cast<uint64_t>(slots);
 
     uint64_t layer_tok_rows = 0;
-    if (slots > 1 && eff_pool_tokens > 0) {
+    // GGUF TP (`tp2_engine.cu`) uses the dynamic paged pool for global layers only; sliding-window layers
+    // allocate per-slot ring buffers matching `compute_swa_kv_alloc_tokens(sliding_window, ctx, 512, spec)`.
+    if (gguf_tp && ls.is_sliding) {
+      const int eff_win = std::min(std::max(1, ls.sliding_window), ctx);
+      const int eff_chunk = std::min(512, ctx);
+      const int swa_rows_per_slot = std::max(1, eff_win + eff_chunk) + spec_pad;
+      layer_tok_rows = static_cast<uint64_t>(swa_rows_per_slot) * static_cast<uint64_t>(slots);
+    } else if (slots > 1 && eff_pool_tokens > 0) {
       const int pool_blks = ls.is_sliding ? p.paged_kv_swa_blocks : p.paged_kv_global_blocks;
       layer_tok_rows = static_cast<uint64_t>(pool_blks) * 16ull + static_cast<uint64_t>(slots) * static_cast<uint64_t>(spec_pad);
     } else {
@@ -1690,6 +1697,19 @@ AutoContextRecommendation recommend_auto_context_length(
     const std::function<bool(int)>& extra_fit_check,
     const std::function<void(int, PlanOptions&)>& customize_opts) {
   validate_xq_kv_options(model, base_opts, /*is_tp=*/false, "dense_planner");
+  {
+    const int req_tp = (base_opts.tp_world == 2 || base_opts.tp_world == 4)
+                           ? base_opts.tp_world
+                           : ((base_opts.parallel_pref == ParallelPref::TensorParallel &&
+                               (base_opts.devices.size() == 2 || base_opts.devices.size() == 4))
+                                  ? static_cast<int>(base_opts.devices.size())
+                                  : 1);
+    if (!model.is_fitq_container() && req_tp > 1 && (base_opts.kv_fp4 || base_opts.kv_q4_fwht)) {
+      vx::fail("dense_planner: --kv-fp4/--kv-q4 is not supported on GGUF TP={} "
+               "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+               req_tp);
+    }
+  }
   AutoContextRecommendation rec;
   const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
   rec.max_model_context = model_cap;

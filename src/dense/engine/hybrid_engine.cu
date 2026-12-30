@@ -6089,6 +6089,7 @@ class GgufEngineBackend final : public EngineBackend {
   int seq_len() const override { return impl_->slot_seq_len[0]; }
   int max_slots() const override { return impl_->max_slots; }
   int max_logit_rows() const override { return impl_->logit_row_cap; }
+  int max_eval_batch_tokens() const override { return impl_->max_decode_m; }
   int max_batch_tokens() const override { return impl_->max_batch; }
   bool supports_batched_prefill() const override {
     return impl_->max_slots > 1 && impl_->stage.is_first && impl_->stage.is_last &&
@@ -7856,6 +7857,8 @@ void HybridDenseEngine::commit_batch_paths(std::span<const BatchSlotCommit> comm
 }
 
 int HybridDenseEngine::max_logit_rows() const { return backend_->max_logit_rows(); }
+
+int HybridDenseEngine::max_eval_batch_tokens() const { return backend_->max_eval_batch_tokens(); }
 
 void HybridDenseEngine::query_gpu_tree_probs_offset(int row_offset, int M, float temperature, float min_p,
                                                     const GpuLogitQuery& q, GpuRowProbStats& out,

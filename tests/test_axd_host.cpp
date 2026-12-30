@@ -110,6 +110,10 @@ bool resolve_dense_serve_cli_for_test(const std::vector<std::string>& raw_args,
                                       bool& out_kv_fp4,
                                       int& out_port,
                                       std::string& out_error);
+bool resolve_dense_serve_cli_paged_and_chunk_for_test(const std::vector<std::string>& raw_args,
+                                                      int& out_paged_kv_state,
+                                                      int& out_prefill_chunk,
+                                                      std::string& out_error);
 }  // namespace axd::cli
 #if defined(AXD_HAVE_CUDA)
 namespace axd::spec {
@@ -4808,6 +4812,66 @@ void test_v101_codex_r3_lane2_fixes() {
         {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "q4"}, au, nv, nd, ef, q8, fp4, p, err2);
     AXD_EXPECT(!direct1 && !direct2 && err1 == err2 && !err1.empty(),
                "R3 P1-3: direct axd_main rejects --mode exact + --kv q4 identically in either order");
+
+    // Codex R1 P1-5 & P1-6: config `"paged-kv": false` disables auto paged KV, and `--prefill-chunk` defaults to 0 / honors 2048.
+    const auto cfg_paged_false = std::filesystem::temp_directory_path() / "axd_r1_paged_false_cfg.json";
+    {
+      std::ofstream ofs(cfg_paged_false);
+      ofs << "{\n  \"model\": \"m.gguf\",\n  \"max-slots\": 4,\n  \"paged-kv\": false,\n  \"prefill-chunk\": 2048\n}\n";
+    }
+    int pk_state = -99, pf_chunk = -1;
+    std::string perr;
+    const bool ok_pf_cfg = axd::cli::resolve_dense_serve_cli_paged_and_chunk_for_test(
+        {"vx", "serve", "--config", cfg_paged_false.string()}, pk_state, pf_chunk, perr);
+    std::error_code rm_ec;
+    std::filesystem::remove(cfg_paged_false, rm_ec);
+    AXD_EXPECT(ok_pf_cfg && pk_state == 0 && pf_chunk == 2048,
+               "Codex R1 P1-5/6: config paged-kv=false disables auto paged KV and prefill-chunk=2048 is honored");
+
+    int pk_def = -99, pf_def = -1;
+    const bool ok_pf_def = axd::cli::resolve_dense_serve_cli_paged_and_chunk_for_test(
+        {"vx", "serve", "m.gguf", "--max-slots", "4"}, pk_def, pf_def, perr);
+    AXD_EXPECT(ok_pf_def && pk_def == -1 && pf_def == 0,
+               "Codex R1 P1-5/6: unspecified paged-kv is unset (-1) and prefill-chunk defaults to 0 (auto)");
+
+    // Codex R1 P1-3 & P1-4: GGUF TP=2 SWA layers use per-slot ring buffers (not global paged pool) AND
+    // explicit `--kv-fp4` fails closed on GGUF TP=2.
+    {
+      const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+      const auto rtx3090 = axd::plan::make_preset_card("rtx3090-24g");
+      axd::plan::PlanOptions po_tp;
+      po_tp.max_context = 196608;
+      po_tp.max_slots = 2;
+      po_tp.paged_kv_pool_tokens = 196608;
+      po_tp.kv_fp8_or_q8 = false;
+      po_tp.kv_fp4 = false;
+      po_tp.tp_world = 2;
+      po_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+      po_tp.devices = {0, 1};
+      po_tp.device_vram_free_bytes = {rtx3090.vram_free_bytes, rtx3090.vram_free_bytes};
+      const auto sp_tp = axd::plan::build_split_plan(g12, rtx3090, po_tp);
+      AXD_EXPECT(sp_tp.tp_world == 2 && sp_tp.paged_kv_swa_blocks == 0 && sp_tp.paged_kv_global_blocks > 0 &&
+                     sp_tp.kv_cache_vram_bytes < (12ull << 30),
+                 "Codex R1 P1-3: GGUF TP=2 Gemma4-12B SWA KV uses ring buffers (~0.48 GiB), not global paged pool (30 GiB)");
+
+      po_tp.kv_fp4 = true;
+      bool fp4_rejected = false;
+      try {
+        (void)axd::plan::build_split_plan(g12, rtx3090, po_tp);
+      } catch (const std::exception&) {
+        fp4_rejected = true;
+      }
+      AXD_EXPECT(fp4_rejected, "Codex R1 P1-4: build_split_plan rejects explicit --kv-fp4 on GGUF TP=2 fail-closed");
+
+      bool auto_ctx_fp4_rejected = false;
+      try {
+        (void)axd::plan::recommend_auto_context_length(g12, rtx3090, po_tp);
+      } catch (const std::exception&) {
+        auto_ctx_fp4_rejected = true;
+      }
+      AXD_EXPECT(auto_ctx_fp4_rejected,
+                 "Codex R1 P1-4: recommend_auto_context_length rejects explicit --kv-fp4 on GGUF TP=2 fail-closed");
+    }
   }
 
   // 4. P1-4: Single-slot sampler `min_p = 1.0f` parity with batch sampler.

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -420,29 +421,27 @@ void populate_dense_device_hints(axd::plan::PlanOptions& popts,
   }
 }
 
-bool coerce_gguf_tp_kv_fp4_if_needed(const axd::model::DenseModelSpec& mspec,
-                                     axd::plan::PlanOptions& popts,
-                                     bool* kv_q8_opt,
-                                     bool* kv_fp4_opt,
+void validate_gguf_tp_kv_fp4_or_fail(const axd::model::DenseModelSpec& mspec,
+                                     const axd::plan::PlanOptions& popts,
                                      const char* tag) {
   const bool is_tp = (popts.tp_world > 1) ||
                      (popts.parallel_pref == axd::plan::ParallelPref::TensorParallel &&
                       (popts.devices.size() == 2 || popts.devices.size() == 4));
-  const bool req_fp4 = popts.kv_fp4 || popts.kv_q4_fwht || (kv_fp4_opt && *kv_fp4_opt);
+  const bool req_fp4 = popts.kv_fp4 || popts.kv_q4_fwht;
   if (!mspec.is_fitq_container() && is_tp && req_fp4) {
     const int eff_tp = (popts.tp_world > 1) ? popts.tp_world : static_cast<int>(popts.devices.size());
-    std::fprintf(stderr,
-                 "[%s] warning: --kv-fp4/--kv-q4 is not supported on GGUF TP=%d "
-                 "(supported on single-GPU, --pp, and FITQ TP=2); falling back to INT8 KV cache.\n",
-                 tag, eff_tp);
-    popts.kv_fp4 = false;
-    popts.kv_q4_fwht = false;
-    popts.kv_fp8_or_q8 = true;
-    if (kv_fp4_opt) *kv_fp4_opt = false;
-    if (kv_q8_opt) *kv_q8_opt = true;
-    return true;
+    vx::fail("[{}] --kv-fp4/--kv-q4 is not supported on GGUF TP={} "
+             "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+             tag, eff_tp);
   }
-  return false;
+}
+
+int parse_prefill_chunk_cli_value(std::string_view val,
+                                  const char* flag_name,
+                                  int max_prefill_chunk = 8192) {
+  return std::clamp(axd::cli::parse_strict_int_flag(val, flag_name),
+                    32,
+                    std::max(max_prefill_chunk, 8192));
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -916,7 +915,7 @@ struct DenseServeParsedArgs {
   float default_relax_r = 0.0f;
   float default_relax_r_prose = 0.0f;
   int default_spec_window = 16;
-  int prefill_chunk = 2048;
+  int prefill_chunk = 0;
   int tp_world_req = 0;
   int device = 0;
   std::vector<int> devices_list;
@@ -928,8 +927,7 @@ struct DenseServeParsedArgs {
   int max_slots = 1;
   bool exact_fp32 = false;
   int paged_kv_tokens = 0;
-  bool force_paged_kv = false;
-  bool disable_paged_kv = false;
+  std::optional<bool> paged_kv_override;
   int dflash_slots = 0;
   bool unlock_concurrency = false;
   int threads = 0;
@@ -1074,7 +1072,18 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
       if (auto v = get_k("exact-fp32"); parse_cfg_bool_true(v)) out.exact_fp32 = true;
     }
     if (!explicit_keys.count("paged-kv")) {
-      if (auto v = get_k("paged-kv"); parse_cfg_bool_true(v)) out.force_paged_kv = true;
+      if (auto v = get_k("paged-kv"); !v.empty()) {
+        bool bv = false;
+        if (!parse_bool_literal(v, bv)) {
+          vx::fail("config:paged-kv: invalid boolean value '{}'", v);
+        }
+        out.paged_kv_override = bv;
+      }
+    }
+    if (!explicit_keys.count("prefill-chunk")) {
+      if (auto v = get_k2("prefill-chunk", "chunked-prefill"); !v.empty()) {
+        out.prefill_chunk = parse_prefill_chunk_cli_value(v, "config:prefill-chunk", max_prefill_chunk);
+      }
     }
     if (!explicit_keys.count("unlock-concurrency")) {
       if (auto v = get_k2("unlock-concurrency", "max-slots-unlock"); parse_cfg_bool_true(v)) {
@@ -1258,14 +1267,13 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
       out.unlock_concurrency = bval;
     }
     else if (parse_dense_bool_arg(a, "--paged-kv", bval)) {
-      out.force_paged_kv = bval;
-      out.disable_paged_kv = !bval;
+      out.paged_kv_override = bval;
     }
     else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
       out.paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
     }
     else if (a == "--prefill-chunk" || a == "--chunked-prefill") {
-      out.prefill_chunk = std::clamp(axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()), 32, std::max(max_prefill_chunk, 8192));
+      out.prefill_chunk = parse_prefill_chunk_cli_value(next(), std::string(a).c_str(), max_prefill_chunk);
     }
     else if (a == "--dflash-slots") {
       out.dflash_slots = parse_dflash_slots_arg(next(), "--dflash-slots");
@@ -1733,7 +1741,7 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--kv-mode" || a == "--kv") apply_kv_mode_str(next(), popts.kv_fp8_or_q8, popts.kv_fp4, &popts.kv_xq_bits);
     else if (a == "--max-slots" || a == "--slots") popts.max_slots = std::max(1, axd::cli::parse_strict_int_flag(next(), "--max-slots"));
     else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
-    else if (a == "--paged-kv") { force_paged_kv = true; disable_paged_kv = false; }
+    else if (bool pv = false; parse_dense_bool_arg(a, "--paged-kv", pv)) { force_paged_kv = pv; disable_paged_kv = !pv; }
     else if (a == "--no-paged-kv") { force_paged_kv = false; disable_paged_kv = true; }
     else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
       popts.paged_kv_pool_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
@@ -1859,7 +1867,7 @@ int cmd_plan(int argc, char** argv) {
     cards.push_back(axd::plan::make_preset_card(card));
   }
 
-  (void)coerce_gguf_tp_kv_fp4_if_needed(mspec, popts, nullptr, nullptr, "PLAN");
+  validate_gguf_tp_kv_fp4_or_fail(mspec, popts, "PLAN");
 
   for (const auto& hw : cards) {
     axd::plan::PlanOptions card_popts = popts;
@@ -2976,7 +2984,7 @@ int cmd_run(int argc, char** argv) {
       paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
     }
     else if (a == "--chunked-prefill" || a == "--prefill-chunk") {
-      prefill_chunk = std::clamp(axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()), 32, axd::engine::kPrefillChunkSize);
+      prefill_chunk = parse_prefill_chunk_cli_value(next(), std::string(a).c_str());
     }
     else if (a == "--dflash-slots") dflash_slots_req = parse_dflash_slots_arg(next(), "--dflash-slots");
     else if (parse_dense_bool_arg(a, "--unlock-concurrency", bval) ||
@@ -3156,7 +3164,14 @@ int cmd_run(int argc, char** argv) {
        parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr, device);
-  (void)coerce_gguf_tp_kv_fp4_if_needed(model_spec, popts, &kv_q8, &kv_fp4, "RUN");
+  validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "RUN");
+  bool eff_exact_fp32_run = exact_fp32;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    eff_exact_fp32_run = true;
+  }
+  if (eff_exact_fp32_run && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+    popts.kv_fp8_or_q8 = false;
+  }
   popts.drafter_loaded = draft.requested;
   popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
@@ -3668,8 +3683,7 @@ struct DenseServeLoadParams {
   int max_slots = 1;
   bool exact_fp32 = false;
   int paged_kv_tokens = 0;
-  bool force_paged_kv = false;
-  bool disable_paged_kv = false;
+  std::optional<bool> paged_kv_override;
   int dflash_slots = 0;
   bool unlock_concurrency = false;
   int threads = 0;
@@ -3861,13 +3875,19 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   auto engram_adapter = load_cli_engram_adapter(lp.engram_adapter_path, model_spec);
   const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
 
-  const bool auto_paged_kv = (!lp.disable_paged_kv && lp.max_slots > 1 && lp.paged_kv_tokens == 0);
+  const bool force_paged_kv = lp.paged_kv_override.value_or(false);
+  const bool disable_paged_kv = lp.paged_kv_override.has_value() && !(*lp.paged_kv_override);
+  const bool auto_paged_kv = (!disable_paged_kv && lp.max_slots > 1 && lp.paged_kv_tokens == 0);
   int eff_paged_kv_tokens =
       (lp.paged_kv_tokens > 0)
           ? lp.paged_kv_tokens
           : (auto_paged_kv
                  ? axd::plan::compute_auto_paged_kv_pool_tokens(lp.max_slots, max_ctx, false, 0)
-                 : (lp.force_paged_kv ? std::max(1, max_ctx) : 0));
+                 : (force_paged_kv ? std::max(1, max_ctx) : 0));
+  bool eff_exact_fp32 = lp.exact_fp32;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    eff_exact_fp32 = true;
+  }
   bool eff_kv_q8 = lp.kv_q8;
   bool eff_kv_fp4 = lp.kv_fp4;
   axd::plan::PlanOptions popts;
@@ -3890,7 +3910,11 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
        lp.parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr, lp.device);
-  (void)coerce_gguf_tp_kv_fp4_if_needed(model_spec, popts, &eff_kv_q8, &eff_kv_fp4, "SERVE");
+  validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "SERVE");
+  if (eff_exact_fp32 && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+    eff_kv_q8 = false;
+    popts.kv_fp8_or_q8 = false;
+  }
   popts.drafter_loaded = draft.requested;
   popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
@@ -3907,7 +3931,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
         [&](int cand_ctx, axd::plan::PlanOptions& po) {
           if (auto_paged_kv) {
             po.paged_kv_pool_tokens = axd::plan::compute_auto_paged_kv_pool_tokens(lp.max_slots, cand_ctx, false, 0);
-          } else if (lp.force_paged_kv && lp.paged_kv_tokens == 0) {
+          } else if (force_paged_kv && lp.paged_kv_tokens == 0) {
             po.paged_kv_pool_tokens = std::max(1, cand_ctx);
           }
           if (draft.has_dflash_source()) {
@@ -3917,7 +3941,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
         });
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
-    if (lp.force_paged_kv && lp.paged_kv_tokens == 0 && !auto_paged_kv) {
+    if (force_paged_kv && lp.paged_kv_tokens == 0 && !auto_paged_kv) {
       eff_paged_kv_tokens = std::max(1, max_ctx);
       popts.paged_kv_pool_tokens = eff_paged_kv_tokens;
     }
@@ -4135,8 +4159,7 @@ int cmd_serve(int argc, char** argv) {
   lp.max_slots = parsed.max_slots;
   lp.exact_fp32 = parsed.exact_fp32;
   lp.paged_kv_tokens = parsed.paged_kv_tokens;
-  lp.force_paged_kv = parsed.force_paged_kv;
-  lp.disable_paged_kv = parsed.disable_paged_kv;
+  lp.paged_kv_override = parsed.paged_kv_override;
   lp.dflash_slots = parsed.dflash_slots;
   lp.unlock_concurrency = parsed.unlock_concurrency;
   lp.threads = parsed.threads;
@@ -4763,7 +4786,14 @@ int cmd_chat(int argc, char** argv) {
        parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr, device);
-  (void)coerce_gguf_tp_kv_fp4_if_needed(model_spec, popts, &kv_q8, &kv_fp4, "CHAT");
+  validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "CHAT");
+  bool eff_exact_fp32_chat = exact_fp32;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    eff_exact_fp32_chat = true;
+  }
+  if (eff_exact_fp32_chat && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+    popts.kv_fp8_or_q8 = false;
+  }
   popts.drafter_loaded = draft.is_dflash;
   popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
@@ -5122,7 +5152,7 @@ int cmd_bench_serve(int argc, char** argv) {
   std::vector<int> concurrencies = {1, 4, 8, 16};
   int max_slots = 0;
   int paged_kv_tokens = 0;
-  int prefill_chunk = axd::engine::kPrefillChunkSize;
+  int prefill_chunk = 0;  // 0 = auto (target.max_batch_tokens()); explicit --prefill-chunk N honored verbatim
   int max_tokens = 256;
   int max_ctx = 4096;
   int reps = 3;
@@ -5164,10 +5194,12 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--concurrency") concurrencies = parse_int_csv(next());
     else if (a == "--max-slots" || a == "--slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
     else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
-    else if (a == "--paged-kv") { force_paged_kv = true; disable_paged_kv = false; }
+    else if (bool pv = false; parse_dense_bool_arg(a, "--paged-kv", pv)) { force_paged_kv = pv; disable_paged_kv = !pv; }
     else if (a == "--no-paged-kv") { force_paged_kv = false; disable_paged_kv = true; }
     else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--prefill-chunk" || a == "--chunked-prefill") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
+    else if (a == "--prefill-chunk" || a == "--chunked-prefill") {
+      prefill_chunk = parse_prefill_chunk_cli_value(next(), std::string(a).c_str());
+    }
     else if (a == "--dflash-slots") {
       dflash_slots_req = parse_dflash_slots_arg(next(), "--dflash-slots");
       if (dflash_slots_req < 0) drafter_arg = "none";
@@ -5284,7 +5316,14 @@ int cmd_bench_serve(int argc, char** argv) {
        parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr, device);
-  (void)coerce_gguf_tp_kv_fp4_if_needed(model_spec, popts, &kv_q8, &kv_fp4, "BENCH-SERVE");
+  validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "BENCH-SERVE");
+  bool eff_exact_fp32_bs = exact_fp32;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    eff_exact_fp32_bs = true;
+  }
+  if (eff_exact_fp32_bs && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+    popts.kv_fp8_or_q8 = false;
+  }
   popts.drafter_loaded = use_dflash;
   popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
@@ -5754,7 +5793,7 @@ int print_dense_plan(const std::filesystem::path& path,
                               ? opts.devices.front()
                               : (!pr.gpus.empty() ? pr.gpus.front().index : 0);
   populate_dense_device_hints(opts, pr, primary_dev);
-  (void)coerce_gguf_tp_kv_fp4_if_needed(spec, opts, &eff_kv_int8, &eff_kv_fp4, "PLAN");
+  validate_gguf_tp_kv_fp4_or_fail(spec, opts, "PLAN");
   const axd::plan::HardwareEnvelope hw = axd::plan::envelope_from_probe(pr, primary_dev);
   const axd::plan::SplitPlan sp = axd::plan::build_split_plan(spec, hw, opts);
   const std::string report = axd::plan::format_split_plan(spec, sp);
@@ -6159,6 +6198,33 @@ bool resolve_dense_serve_cli_for_test(const std::vector<std::string>& raw_args,
     out_kv_q8 = p.kv_q8;
     out_kv_fp4 = p.kv_fp4;
     out_port = p.port_int;
+    return true;
+  } catch (const std::exception& e) {
+    out_error = e.what();
+    return false;
+  }
+}
+
+bool resolve_dense_serve_cli_paged_and_chunk_for_test(const std::vector<std::string>& raw_args,
+                                                      int& out_paged_kv_state,
+                                                      int& out_prefill_chunk,
+                                                      std::string& out_error) {
+  out_error.clear();
+  try {
+    std::vector<std::string> raw_copy = raw_args;
+    std::vector<char*> raw_argv;
+    raw_argv.reserve(raw_copy.size() + 1);
+    for (auto& s : raw_copy) raw_argv.push_back(s.data());
+    raw_argv.push_back(nullptr);
+
+    std::vector<std::string> norm_storage;
+    std::vector<char*> norm_argv;
+    normalize_dense_argv(static_cast<int>(raw_copy.size()), raw_argv.data(), norm_storage, norm_argv);
+
+    const DenseServeParsedArgs p = parse_dense_serve_cli_args(
+        static_cast<int>(norm_storage.size()), norm_argv.data(), 128, 2048, /*read_env=*/false);
+    out_paged_kv_state = p.paged_kv_override.has_value() ? (*p.paged_kv_override ? 1 : 0) : -1;
+    out_prefill_chunk = p.prefill_chunk;
     return true;
   } catch (const std::exception& e) {
     out_error = e.what();

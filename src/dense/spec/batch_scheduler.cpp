@@ -1595,7 +1595,9 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
 bool ContinuousBatchScheduler::step_batched_decode() {
   std::vector<int> dec_sids;
   dec_sids.reserve(static_cast<size_t>(max_slots_));
-  for (int i = 0; i < max_slots_; ++i) {
+  const int start_sid = (max_slots_ > 0) ? (decode_rr_cursor_ % max_slots_) : 0;
+  for (int off = 0; off < max_slots_; ++off) {
+    const int i = (start_sid + off) % max_slots_;
     auto& s = slots_[static_cast<size_t>(i)];
     if (s.phase != SlotPhase::Decoding) continue;
     if (s.req.is_cancelled && s.req.is_cancelled()) {
@@ -1606,20 +1608,19 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   }
   if (dec_sids.empty()) return false;
 
-  // Stamp decode start time when each slot enters its first actual decode round (accurate pure_dec!)
-  const auto dec_step_t0 = std::chrono::steady_clock::now();
-  for (int sid : dec_sids) {
-    auto& s = slots_[static_cast<size_t>(sid)];
-    if (!s.gen_started) {
-      s.gen_t0 = dec_step_t0;
-      s.gen_started = true;
-    }
-  }
-
   const int C = static_cast<int>(dec_sids.size());
   const int V = target_.spec().n_vocab;
   const int max_ctx = target_.split_plan().opts.max_context;
-  const int logit_cap = target_.max_logit_rows();
+  const int logit_cap = std::max(1, target_.max_logit_rows());
+  const int engine_eval_cap = std::max(1, std::min(engine::kMaxBatchTokens, target_.max_eval_batch_tokens()));
+  const int vram_row_cap =
+      vram_graph_buckets_.empty() ? engine_eval_cap : std::max(1, vram_graph_buckets_.back());
+  const int base_row_cap = std::max(1, std::min(engine_eval_cap, vram_row_cap));
+
+  // First cap active decode slots by the backend's hard evaluate_batch() token limit (e.g. 32 on GGUF TP).
+  if (C > base_row_cap) {
+    dec_sids.resize(static_cast<size_t>(base_row_cap));
+  }
 
   bool any_needs_logits = false;
   bool any_wants_dflash = false;
@@ -1636,17 +1637,29 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     }
   }
 
-  const int vram_row_cap =
-      vram_graph_buckets_.empty() ? engine::kMaxBatchTokens : std::max(1, vram_graph_buckets_.back());
-  const int raw_row_budget = any_needs_logits
-                                 ? std::min(engine::kMaxBatchTokens, logit_cap)
-                                 : engine::kMaxBatchTokens;
-  const int total_row_budget = std::max(1, std::min(raw_row_budget, vram_row_cap));
+  const int total_row_budget = any_needs_logits
+                                   ? std::max(1, std::min(base_row_cap, logit_cap))
+                                   : base_row_cap;
 
-  // If C exceeds total_row_budget (e.g., C > logit_cap when logits are needed), process a slice per step
-  if (C > total_row_budget) {
+  // If active decode slots still exceed total_row_budget (e.g., C > logit_cap when logits are needed), slice cleanly
+  // and advance the round-robin cursor so all slots make fair progress without starvation.
+  if (static_cast<int>(dec_sids.size()) > total_row_budget) {
     dec_sids.resize(static_cast<size_t>(total_row_budget));
   }
+  if (static_cast<int>(dec_sids.size()) < C && max_slots_ > 0) {
+    decode_rr_cursor_ = (dec_sids.back() + 1) % max_slots_;
+  }
+
+  // Stamp decode start time when each slot enters its first actual decode round (accurate pure_dec!)
+  const auto dec_step_t0 = std::chrono::steady_clock::now();
+  for (int sid : dec_sids) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (!s.gen_started) {
+      s.gen_t0 = dec_step_t0;
+      s.gen_started = true;
+    }
+  }
+
   const int eff_C = static_cast<int>(dec_sids.size());
   int max_b_per_slot = std::max(1, total_row_budget / eff_C);
   if (auto_verify_rows_ > 0) {

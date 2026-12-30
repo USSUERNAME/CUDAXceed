@@ -2228,17 +2228,14 @@ struct GgufTpState {
     if (cfg.kv_xq_bits != 0) {
       vx::fail("Tp2Impl: --kv-mode xq{} is currently supported on single-GPU / PP models only (use --pp for multi-GPU)", cfg.kv_xq_bits);
     }
-    const bool req_fp4_kv = cfg.kv_fp4 || plan.opts.kv_fp4 || plan.opts.kv_q4_fwht;
-    if (req_fp4_kv) {
-      std::fprintf(stderr,
-                   "[TP=%d] warning: --kv-fp4/--kv-q4 is not supported by the GGUF TP=%d backend "
-                   "(supported on single-GPU, --pp, and FITQ TP=2); using %s KV cache.\n",
-                   world, world,
-                   (cfg.kv_int8_override == 0 || cfg.exact_fp32_fitq) ? "FP16" : "INT8");
+    if (cfg.kv_fp4 || plan.opts.kv_fp4 || plan.opts.kv_q4_fwht) {
+      vx::fail("Tp2Impl: --kv-fp4/--kv-q4 is not supported by the GGUF TP={} backend "
+               "(supported on single-GPU, --pp, and FITQ TP=2); use --kv-q8 or --kv-f16 instead",
+               world);
     }
     if (cfg.kv_int8_override >= 0) {
       kv_fmt = (cfg.kv_int8_override != 0) ? kKvFmtInt8 : kKvFmtFp16;
-    } else if (!cfg.exact_fp32_fitq && (plan.opts.kv_fp8_or_q8 || req_fp4_kv)) {
+    } else if (!cfg.exact_fp32_fitq && plan.opts.kv_fp8_or_q8) {
       kv_fmt = kKvFmtInt8;
     } else {
       kv_fmt = kKvFmtFp16;
@@ -5437,6 +5434,7 @@ class GgufTpEngineBackend final : public EngineBackend {
   }
 
   int max_logit_rows() const override { return st_->logit_row_cap; }
+  int max_eval_batch_tokens() const override { return kMaxSpecWindow; }
   int device() const override { return st_->rk[0].dev; }
   bool uses_int8_kv() const override { return st_->kv_int8; }
   bool uses_fp4_kv() const override { return false; }

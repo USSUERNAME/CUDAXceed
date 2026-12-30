@@ -2251,6 +2251,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   int seq_len() const override { return slot_seq_len_[0]; }
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
+  int max_eval_batch_tokens() const override { return std::min(kMaxBatchTokens, max_batch_); }
   int max_batch_tokens() const override { return max_batch_; }
   bool supports_batched_prefill() const override {
     return max_slots_ > 1 && stage_.is_first && stage_.is_last && !kv_fp4_ && !has_long_rope_;

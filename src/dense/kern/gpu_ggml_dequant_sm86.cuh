@@ -236,17 +236,28 @@ struct Q8_1ActScratch {
   int max_k = 0;
 };
 
+struct Q8_1ScratchEntry {
+  int dev = -1;
+  uintptr_t stream_key = 0;
+  Q8_1ActScratch sc{};
+};
+
 inline Q8_1ActScratch* get_q8_1_act_scratch(cudaStream_t stream = nullptr) {
-  static Q8_1ActScratch s_dev[32]{};
-  static std::atomic<uint8_t> s_ready[32]{};
+  static constexpr int kMaxEntries = 256;
+  static Q8_1ScratchEntry s_entries[kMaxEntries]{};
+  static std::atomic<int> s_count{0};
   static std::mutex s_mu;
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
     (void)cudaGetLastError();
     return nullptr;
   }
-  if (s_ready[dev].load(std::memory_order_acquire) != 0) {
-    return (s_dev[dev].d_q != nullptr && s_dev[dev].d_d != nullptr) ? &s_dev[dev] : nullptr;
+  const uintptr_t skey = reinterpret_cast<uintptr_t>(stream);
+  const int n = s_count.load(std::memory_order_acquire);
+  for (int i = 0; i < n; ++i) {
+    if (s_entries[i].dev == dev && s_entries[i].stream_key == skey) {
+      return (s_entries[i].sc.d_q != nullptr && s_entries[i].sc.d_d != nullptr) ? &s_entries[i].sc : nullptr;
+    }
   }
   if (stream != nullptr) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -255,9 +266,13 @@ inline Q8_1ActScratch* get_q8_1_act_scratch(cudaStream_t stream = nullptr) {
     }
   }
   std::lock_guard<std::mutex> lk(s_mu);
-  if (s_ready[dev].load(std::memory_order_acquire) != 0) {
-    return (s_dev[dev].d_q != nullptr && s_dev[dev].d_d != nullptr) ? &s_dev[dev] : nullptr;
+  const int n_locked = s_count.load(std::memory_order_relaxed);
+  for (int i = 0; i < n_locked; ++i) {
+    if (s_entries[i].dev == dev && s_entries[i].stream_key == skey) {
+      return (s_entries[i].sc.d_q != nullptr && s_entries[i].sc.d_d != nullptr) ? &s_entries[i].sc : nullptr;
+    }
   }
+  if (n_locked >= kMaxEntries) return nullptr;
   const size_t q_bytes =
       (static_cast<size_t>(Q8_1ActScratch::kMaxRows) * static_cast<size_t>(Q8_1ActScratch::kMaxK) + 255u) &
       ~size_t(255u);
@@ -271,12 +286,15 @@ inline Q8_1ActScratch* get_q8_1_act_scratch(cudaStream_t stream = nullptr) {
     (void)cudaGetLastError();
     return nullptr;
   }
-  s_dev[dev].d_q = reinterpret_cast<int8_t*>(raw);
-  s_dev[dev].d_d = reinterpret_cast<float*>(raw + q_bytes);
-  s_dev[dev].max_rows = Q8_1ActScratch::kMaxRows;
-  s_dev[dev].max_k = Q8_1ActScratch::kMaxK;
-  s_ready[dev].store(1, std::memory_order_release);
-  return &s_dev[dev];
+  auto& e = s_entries[n_locked];
+  e.dev = dev;
+  e.stream_key = skey;
+  e.sc.d_q = reinterpret_cast<int8_t*>(raw);
+  e.sc.d_d = reinterpret_cast<float*>(raw + q_bytes);
+  e.sc.max_rows = Q8_1ActScratch::kMaxRows;
+  e.sc.max_k = Q8_1ActScratch::kMaxK;
+  s_count.store(n_locked + 1, std::memory_order_release);
+  return &e.sc;
 }
 
 inline bool q8_dp4a_enabled() {

@@ -340,6 +340,7 @@ class ContinuousBatchScheduler {
   std::vector<bool> slot_last_had_mm_;
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
+  int decode_rr_cursor_ = 0;
   bool dflash_ingest_pending_ = false;
   bool last_decode_was_multi_slot_ = false;
   bool c1_ewma_init_ = false;

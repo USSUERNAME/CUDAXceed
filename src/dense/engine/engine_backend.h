@@ -33,6 +33,7 @@ class EngineBackend {
   virtual bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const = 0;
   virtual int slot_seq_len(int slot_id) const = 0;
   virtual int max_logit_rows() const = 0;
+  virtual int max_eval_batch_tokens() const { return kMaxBatchTokens; }
   virtual int device() const = 0;
   virtual bool uses_int8_kv() const = 0;
   virtual bool uses_fp4_kv() const { return false; }

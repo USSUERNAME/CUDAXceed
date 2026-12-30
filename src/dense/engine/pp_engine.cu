@@ -102,6 +102,11 @@ class PipelineEngineBackend final : public EngineBackend {
   }
   int slot_seq_len(int sid) const override { return stages_.front()->slot_seq_len(sid); }
   int max_logit_rows() const override { return stages_.back()->max_logit_rows(); }
+  int max_eval_batch_tokens() const override {
+    int cap = kMaxBatchTokens;
+    for (const auto& s : stages_) cap = std::min(cap, s->max_eval_batch_tokens());
+    return cap;
+  }
   int device() const override { return stages_.front()->device(); }
   bool uses_int8_kv() const override { return stages_.front()->uses_int8_kv(); }
   bool uses_fp4_kv() const override { return stages_.front()->uses_fp4_kv(); }
