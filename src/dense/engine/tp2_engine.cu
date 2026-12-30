@@ -2050,6 +2050,8 @@ struct GgufTpState {
   bool use_cta_torq = false;
   bool use_host_cross_dma = false;
   bool use_host_bulk_prefill = false;
+  bool use_hybrid_cross_dma = false;
+  bool use_host_bulk_i8 = false;
   bool force_host_torq_m1 = false;
   bool force_pcie_torq_m1 = false;
   bool use_tp4_rsag = false;
@@ -2394,12 +2396,16 @@ struct GgufTpState {
       // For TP=2 Non-P2P Host Bulk Prefill: Zero-CPU Async Cross-DMA eliminates 100% of CPU reduction
       // & host sync stalls (identical PCIe bytes as Host-Reduce, zero double-FP16 rounding!).
       use_host_cross_dma = (world == 2) && !kern::tp2::tp_env_flag("VXD_TP_HOST_CPU_REDUCE");
+      use_host_bulk_i8 = (world == 2) && kern::tp2::tp_env_flag("VXD_TP_HOST_BULK_INT8");
     } else if (transport == TpCommTransport::PcieP2pLl8) {
       use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8");
       force_pcie_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_PCIE_FORCE_TORQ");
       // Hybrid mode: keep 128-bit PCIe P2P for low-latency decode (`M <= 32`) while offloading
       // bulk prefill (`M > 32`) to pinned host RAM + AVX2/F16C CPU reduction pool (0 extra VRAM).
       use_host_bulk_prefill = (world == 2) && kern::tp2::tp_env_flag("VXD_TP_HYBRID_HOST_PREFILL");
+      use_hybrid_cross_dma = (world == 2) && kern::tp2::tp_env_flag("VXD_TP_HYBRID_CROSS_DMA");
+      use_host_bulk_i8 = (world == 2) && kern::tp2::tp_env_flag("VXD_TP_HOST_BULK_INT8");
+      if (use_host_bulk_prefill && use_hybrid_cross_dma) use_host_cross_dma = true;
     } else {
       // Zero-Fence 128-bit NVLink LL16 (`st/ld.volatile.global.v4.u32`) eliminates MEMBAR.SYS & flag RTT on sm_70!
       if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
@@ -3243,8 +3249,11 @@ struct GgufTpState {
                 tp_transport_label(transport, use_ll_f16, use_cta_torq, use_nvlink_ll16),
                 max_batch, bulk_tile_rows,
                 (transport == TpCommTransport::HostMailboxLl8)
-                    ? (use_host_cross_dma ? ",cross-dma" : ",cpu-pool")
-                    : (use_host_bulk_prefill ? ",hybrid-host-cpu-pool" : ""),
+                    ? (use_host_cross_dma ? (use_host_bulk_i8 ? ",cross-dma+i8" : ",cross-dma") : ",cpu-pool")
+                    : (use_host_bulk_prefill
+                           ? (use_hybrid_cross_dma ? (use_host_bulk_i8 ? ",hybrid-cross-dma+i8" : ",hybrid-cross-dma")
+                                                   : ",hybrid-host-cpu-pool")
+                           : ""),
                 num_slots, kv_str, total_global_blocks * kKvPageSize,
                 head_list.c_str(),
                 keep_r0_full_head ? " (rank0 full head for DFlash)" : "",
@@ -3844,29 +3853,37 @@ struct GgufTpState {
     const bool peer_fp16 = !cfg.exact_fp32_fitq;
     const int n_tiles = (M + bulk_tile_rows - 1) / bulk_tile_rows;
 
-    if (transport == TpCommTransport::HostMailboxLl8 && use_host_cross_dma) {
+    if ((transport == TpCommTransport::HostMailboxLl8 || (use_host_bulk_prefill && use_hybrid_cross_dma)) &&
+        use_host_cross_dma) {
       // TP=2 ZERO-CPU Full-Duplex Async Cross-DMA Prefill (`0` CPU reduction, `0` cudaEventSynchronize!):
-      //   - `compute_stream`: Pack(t) & Fused Multi-Peer Add+Norm+Res+Tap+NextNorm+FWHT(t) at 900 GB/s HBM2!
-      //   - `comm_streams[0]` (CE0): D2H(t) -> `rk[r].h_bulk_tx_pin[t&1]`
-      //   - `comm_streams[1]` (CE1): waits `rk[1-r].ev_push_done[t&1][0]` (cross-GPU GPU-side wait!) ->
-      //                              H2D(t) <- `rk[1-r].h_bulk_tx_pin[t&1]` (TRUE 100% Full-Duplex PCIe!)
+      // Supports both FP16 (default) and Group-128 INT8 (`VXD_TP_HOST_BULK_INT8=1`, 1.94x less PCIe bytes!).
+      const bool use_i8 = use_host_bulk_i8 && peer_fp16 && ((D & 127) == 0);
       const int pr = 1 - r;
+      auto tile_copy_bytes = [&](int n_rows) -> size_t {
+        if (use_i8) return static_cast<size_t>(n_rows) * (static_cast<size_t>(D) + static_cast<size_t>(D >> 7) * sizeof(float));
+        if (peer_fp16) return static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float));
+        return static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float);
+      };
       auto enqueue_cross_pack_d2h = [&](int t) {
         const int pp = t & 1;
         const int row0 = t * bulk_tile_rows;
         const int n_rows = std::min(bulk_tile_rows, M - row0);
         const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
-        const size_t copy_bytes = peer_fp16
-                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
-                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+        const size_t copy_bytes = tile_copy_bytes(n_rows);
         const void* d_src = sub_tile;
         if (peer_fp16) {
           if (rs.tx_busy[pp]) {
             AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][0], 0));
           }
-          __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
-          float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
-          kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
+          if (use_i8) {
+            int8_t* tx_i8 = static_cast<int8_t*>(rs.d_bulk_tx[pp]);
+            float* tx_sc = reinterpret_cast<float*>(tx_i8 + static_cast<size_t>(n_rows) * D);
+            kern::tp2::launch_tp2_pack_row_i8_g128(rs.compute_stream, sub_tile, n_rows, D, tx_i8, tx_sc);
+          } else {
+            __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
+            float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
+            kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
+          }
           d_src = rs.d_bulk_tx[pp];
         }
         AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
@@ -3886,9 +3903,7 @@ struct GgufTpState {
         const int pp = t & 1;
         const int row0 = t * bulk_tile_rows;
         const int n_rows = std::min(bulk_tile_rows, M - row0);
-        const size_t copy_bytes = peer_fp16
-                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
-                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+        const size_t copy_bytes = tile_copy_bytes(n_rows);
 
         if (t + 1 < n_tiles) {
           enqueue_cross_pack_d2h(t + 1);
@@ -3906,17 +3921,23 @@ struct GgufTpState {
         AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_h2d_done[pp], 0));
         kern::tp2::TpPeerPtrs4 peers_bulk;
         peers_bulk.peer_bulk[0] = rs.d_bulk_rx[pp][0];
-        if (peer_fp16) {
+        if (use_i8) {
+          peers_bulk.peer_bulk_scales[0] = reinterpret_cast<const float*>(
+              static_cast<const int8_t*>(rs.d_bulk_rx[pp][0]) + static_cast<size_t>(n_rows) * D);
+        } else if (peer_fp16) {
           peers_bulk.peer_bulk_scales[0] = reinterpret_cast<const float*>(
               static_cast<const __half*>(rs.d_bulk_rx[pp][0]) + static_cast<size_t>(n_rows) * D);
         }
         const void* local_tile = peer_fp16
                                      ? rs.d_bulk_tx[pp]
                                      : static_cast<const void*>(d_sub + static_cast<size_t>(row0) * D);
-        const float* local_sc = peer_fp16
+        const float* local_sc = use_i8
                                     ? reinterpret_cast<const float*>(
-                                          static_cast<const __half*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
-                                    : nullptr;
+                                          static_cast<const int8_t*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
+                                    : (peer_fp16
+                                           ? reinterpret_cast<const float*>(
+                                                 static_cast<const __half*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
+                                           : nullptr);
         kern::tp2::launch_tpn_bulk_add_fused_norm_rot128(
             rs.compute_stream, peer_fp16, 2, r,
             local_tile, local_sc, peers_bulk,
@@ -3924,7 +3945,7 @@ struct GgufTpState {
             post_w, post_eps, layer_scalar,
             do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
             xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
-            d_tap_bf16_opt, tap_slot, num_taps);
+            d_tap_bf16_opt, tap_slot, num_taps, use_i8);
         AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
         rs.rx_busy[pp] = true;
         if (!peer_fp16) {
