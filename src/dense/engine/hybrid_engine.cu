@@ -180,6 +180,27 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
   } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type)) && (ncols % 64 == 0)) {
     kern::nvfp4_gpu::pack_nvfp4_concat_sp(segs, src_rb, host_buf.data(), ncols / 64);
     out_is_sp = true;
+#if defined(CX_ARCH_PACK_HOPPER)
+  } else if (type == static_cast<uint32_t>(vx::GgmlType::Q8_0) && (ncols % 128 == 0) &&
+             kern::gpu::current_device_cc() == 90 && vx::arch::hopper::hopper_q8s_enabled()) {
+    const size_t q8s_bytes = vx::arch::hopper::hopper_q8s_total_bytes(total_rows, ncols);
+    if (q8s_bytes > 0u) {
+      std::vector<uint8_t> q8s_buf(q8s_bytes, 0u);
+      std::vector<const uint8_t*> ptrs;
+      std::vector<int> rows;
+      ptrs.reserve(segs.size());
+      rows.reserve(segs.size());
+      for (const auto& sg : segs) {
+        ptrs.push_back(sg.first);
+        rows.push_back(sg.second);
+      }
+      vx::arch::hopper::hopper_pack_q8_0_concat_q8s(
+          ptrs.data(), rows.data(), static_cast<int>(segs.size()), src_rb, q8s_buf.data(), ncols);
+      out_is_sp = true;
+      return upload_raw_rows(q8s_buf.data(), q8s_bytes);
+    }
+    out_is_sp = false;
+#endif
   } else {
     size_t off = 0;
     for (const auto& sg : segs) {
@@ -3042,7 +3063,8 @@ struct GgufEngineImpl {
       if (M < min_q8_f16_m) return nullptr;
     }
 #if defined(CX_ARCH_PACK_HOPPER)
-    const int hopper_min_m = 32;
+    const bool q8s_active = is_q8_0_t && vx::arch::hopper::hopper_q8s_enabled();
+    const int hopper_min_m = q8s_active ? 1 : 32;
     if (!cfg.force_wmma_fp16 && M >= hopper_min_m && (K & 127) == 0 && kern::gpu::current_device_cc() == 90) {
       const size_t min_scratch_b =
           (d_w_full_f16 != nullptr && w_full_f16_bytes > 0)
@@ -3050,9 +3072,9 @@ struct GgufEngineImpl {
               : ((d_q != nullptr && d_gate_buf != nullptr)
                      ? std::min(q_attn_slab_bytes, gate_up_slab_bytes)
                      : size_t(0));
-      if (min_scratch_b > 0 &&
+      if ((q8s_active || min_scratch_b > 0) &&
           vx::arch::hopper::hopper_can_skip_f16_cast(
-              type, M, K, min_scratch_b, /*is_sp_known_false=*/is_q8_0_t, compute_stream)) {
+              type, M, K, min_scratch_b, /*is_sp_known_false=*/!q8s_active, compute_stream)) {
         return nullptr;
       }
     }
@@ -3191,12 +3213,12 @@ struct GgufEngineImpl {
           !skip_for_volta_q4k && scratch_ptr != nullptr && scratch_b > 0) {
         bool direct_fp8_from_f32 = false;
 #if defined(CX_ARCH_PACK_HOPPER)
-        const int hopper_q8_min_m = 32;
+        const int hopper_q8_min_m = fitq_sp ? 1 : 32;
         if (is_q8_0_t && !cfg.force_wmma_fp16 && M >= hopper_q8_min_m && (K & 127) == 0 &&
             out_segs.row_scales == nullptr &&
             cur_cc == 90 &&
             vx::arch::hopper::hopper_can_skip_f16_cast(
-                type, M, K, scratch_b, /*is_sp_known_false=*/true, compute_stream)) {
+                type, M, K, scratch_b, /*is_sp_known_false=*/!fitq_sp, compute_stream)) {
           direct_fp8_from_f32 = true;
         }
 #endif
@@ -3266,8 +3288,9 @@ struct GgufEngineImpl {
           d_in, spec.n_embd, d_w, d_b, spec.n_embd, spec.rms_eps, d_out, spec.n_embd,
           d_mapped, d_mapped ? spec.n_embd : 0);
     } else {
-      kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream>>>(
-          d_in, spec.n_embd, d_w, spec.n_embd, spec.rms_eps, spec.norm_add_unit_offset, d_out, spec.n_embd,
+      kern::gpu::launch_rmsnorm_rows(
+          compute_stream, d_in, spec.n_embd, d_w, spec.n_embd, M,
+          spec.rms_eps, spec.norm_add_unit_offset, d_out, spec.n_embd,
           d_mapped, d_mapped ? spec.n_embd : 0, d_out_f16);
     }
   }

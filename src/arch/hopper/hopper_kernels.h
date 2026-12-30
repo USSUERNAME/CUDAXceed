@@ -230,6 +230,37 @@ bool hopper_launch_q8_0_linear(
     size_t scratch_bytes,
     cudaStream_t stream);
 
+// Hopper sm_90a Exact Lossless Split-Q8S (`Q8_0` Planar Layout) helpers & full-range dispatcher:
+//   - Toggleable via `VX_HOPPER_Q8S=0` (default ON on Hopper cc==90).
+//   - `M = 1..4`: HBM3 streaming L1::no_allocate.L2::256B + in-CTA Q8_1 + PDL GEMV (`0` extra quant launch)
+//   - `M = 5..128` (or up to `VX_HOPPER_Q8S_DIRECT_MAX_M`): Zero-strip direct INT8 WGMMA (`W x X^T`) + TMA 2D + Split-K + PDL
+//   - `M >= 129`: Coalesced 128-bit Q8S -> Block-128 E4M3 strip -> Persistent 128x256 / 128x128 V2 QGMMA
+//   - `exact_fp32 || !allow_tc || force_wmma_fp16`: Exact FP32 Q8S GEMV (never falls through to raw 34B Q8_0!)
+bool hopper_q8s_enabled();
+size_t hopper_q8s_total_bytes(int nrows, int ncols);
+void hopper_pack_q8_0_concat_q8s(
+    const uint8_t* const* seg_ptrs,
+    const int* seg_rows,
+    int n_segs,
+    size_t src_rb,
+    uint8_t* dst,
+    int ncols);
+
+bool hopper_launch_q8s_linear(
+    const uint8_t* d_w_q8s,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    bool exact_fp32,
+    bool allow_tc,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
 // Returns true on Hopper (`cc == 90`) when `ggml_type` (NVFP4 / MXFP4 / MXFP8 / Q8_0) is guaranteed to enter
 // Hopper's direct-from-FP32 FP8 WGMMA path (`k_hopper_quantize_act_e4m3_128_sm90<false>`) so callers
 // can safely omit redundant `F32 -> F16` activation casts (`VX_HOPPER_SKIP_F16_CAST=0` disables).

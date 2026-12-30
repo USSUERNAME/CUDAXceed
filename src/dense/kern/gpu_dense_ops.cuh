@@ -169,13 +169,13 @@ __device__ __forceinline__ void axd_prefetch_l1(const void* p) {
 #endif
 }
 
-// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped`) ----
+// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped` + Hopper PDL) ----
 static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
-    const float* __restrict__ x, int ldx,
+    const float* AXD_PDL_RESTRICT x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
-    float* __restrict__ y, int ldy,
-    float* __restrict__ y_mapped = nullptr, int ldm = 0,
-    __half* __restrict__ y_f16 = nullptr) {
+    float* AXD_PDL_RESTRICT y, int ldy,
+    float* AXD_PDL_RESTRICT y_mapped = nullptr, int ldm = 0,
+    __half* AXD_PDL_RESTRICT y_f16 = nullptr) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -194,13 +194,14 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   const bool reg_cache = vec4 && (D4 <= 2048);
   float4 x_reg[8];
   float sq = 0.0f;
+  axd_pdl_wait();
   if (reg_cache) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int i = tid + (k << 8);
       if (i < D4) {
-        const float4 v = __ldg(x4 + i);
+        const float4 v = x4[i];
         x_reg[k] = v;
         sq = __fmaf_rn(v.x, v.x, sq);
         sq = __fmaf_rn(v.y, v.y, sq);
@@ -211,7 +212,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   } else if (vec4) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       sq = __fmaf_rn(v.x, v.x, sq);
       sq = __fmaf_rn(v.y, v.y, sq);
       sq = __fmaf_rn(v.z, v.z, sq);
@@ -273,7 +274,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
     uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       float4 o;
       if (w4) {
         const float4 wv = __ldg(w4 + i);
@@ -307,6 +308,27 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
       if (hm) hm[i] = __float2half_rn(out_v);
     }
   }
+  axd_pdl_launch_dependents();
+}
+
+inline void launch_rmsnorm_rows(cudaStream_t stream,
+                                const float* x, int ldx,
+                                const float* w, int D, int M,
+                                float eps, bool add_unit_offset,
+                                float* y, int ldy,
+                                float* y_mapped = nullptr, int ldm = 0,
+                                __half* y_f16 = nullptr) {
+  if (M <= 0 || D <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (axd_hopper_pdl_active(stream)) {
+    (void)vx::arch::hopper::launch_kernel_pdl(
+        k_rmsnorm_rows, dim3(static_cast<unsigned>(M)), dim3(256u), 0u, stream, true,
+        x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
+    return;
+  }
+#endif
+  k_rmsnorm_rows<<<M, 256, 0, stream>>>(
+      x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
 }
 
 // ---- 1b. LayerNorm (`(x - mean) * rsqrt(var + eps) * w + b`, for GPT-2 / Falcon / OPT / Phi-2) ----
