@@ -2605,8 +2605,17 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
 
   // Save prefix history for future prefix-affinity & DFlash D2D reuse
   if (error_msg.empty()) {
-    slot_last_tokens_[static_cast<size_t>(sid)] = slot.committed_tokens;
-    slot_last_had_mm_[static_cast<size_t>(sid)] = !slot.req.cfg.mm_spans.empty();
+    if (slot.req.cfg.mm_spans.empty()) {
+      slot_last_tokens_[static_cast<size_t>(sid)] = slot.committed_tokens;
+      slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+      slot_last_mm_sigs_[static_cast<size_t>(sid)].clear();
+    } else {
+      // Non-fast-path (e.g., logprobs / min_tokens) multimodal completions invalidate slot prefix history
+      // so stale image signatures from an earlier fast-path turn can never match overwritten KV.
+      slot_last_tokens_[static_cast<size_t>(sid)].clear();
+      slot_last_had_mm_[static_cast<size_t>(sid)] = true;
+      slot_last_mm_sigs_[static_cast<size_t>(sid)].clear();
+    }
   } else {
     slot_last_tokens_[static_cast<size_t>(sid)].clear();
     slot_last_had_mm_[static_cast<size_t>(sid)] = false;

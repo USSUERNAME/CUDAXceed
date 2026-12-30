@@ -4206,6 +4206,12 @@ uint64_t fnv1a_hash_bytes(const void* data, size_t nbytes, uint64_t seed = 14695
   return h;
 }
 
+uint64_t hash_vision_embeds(const float* embeds_f32, size_t n_elems) {
+  if (!embeds_f32 || n_elems == 0) return 0ull;
+  const uint64_t h = fnv1a_hash_bytes(embeds_f32, n_elems * sizeof(float));
+  return h ? h : 1ull;
+}
+
 uint64_t hash_image_source_key(std::string_view src, bool allow_local_files) {
   uint64_t h = fnv1a_hash_bytes(src.data(), src.size());
   if (allow_local_files && !src.starts_with("data:") && !src.starts_with("http://") && !src.starts_with("https://")) {
@@ -4544,12 +4550,15 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
       const int span_off = static_cast<int>(expanded_ids_out.size());
       expanded_ids_out.insert(expanded_ids_out.end(), static_cast<size_t>(img.num_merged_tokens), vspec.image_token_id);
       expanded_ids_out.push_back(vspec.image_end_token_id);
+      const size_t used_elems =
+          static_cast<size_t>(img.num_merged_tokens) * static_cast<size_t>(img.text_hidden_size);
       mm_spans_out.push_back(engine::MultimodalEmbedSpan{
           span_off,
           img.num_merged_tokens,
           img.embeds_f32.data(),
           img.text_hidden_size,
           img.embeds_f32.size(),
+          hash_vision_embeds(img.embeds_f32.data(), used_elems),
       });
     } else {
       expanded_ids_out.push_back(id);
@@ -4586,12 +4595,15 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
       const int span_off = static_cast<int>(expanded_ids_out.size());
       expanded_ids_out.insert(expanded_ids_out.end(), static_cast<size_t>(img.num_merged_tokens), vspec.image_token_id);
       expanded_ids_out.push_back(vspec.image_end_token_id);
+      const size_t used_elems =
+          static_cast<size_t>(img.num_merged_tokens) * static_cast<size_t>(img.text_hidden_size);
       mm_spans_out.push_back(engine::MultimodalEmbedSpan{
           span_off,
           img.num_merged_tokens,
           img.embeds_f32.data(),
           img.text_hidden_size,
           img.embeds_f32.size(),
+          hash_vision_embeds(img.embeds_f32.data(), used_elems),
       });
     } else {
       expanded_ids_out.push_back(id);
@@ -5817,9 +5829,6 @@ bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& rt,
         }
       }
       expand_vision_placeholders(raw_prompt_ids, out.req_img_results, rt.vision()->spec(), out.prompt_ids, out.mm_spans);
-      for (size_t i = 0; i < out.mm_spans.size() && i < req_img_hashes.size(); ++i) {
-        out.mm_spans[i].content_hash = req_img_hashes[i] ? req_img_hashes[i] : 1ull;
-      }
       rt.cached_img_hashes = std::move(req_img_hashes);
       rt.cached_img_results = out.req_img_results;
     } catch (const std::exception& e) {
@@ -7762,9 +7771,6 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         }
       }
       expand_vision_placeholders(raw_prompt_ids, req_img_results, rt.vision()->spec(), prompt_ids, mm_spans);
-      for (size_t i = 0; i < mm_spans.size() && i < req_img_hashes.size(); ++i) {
-        mm_spans[i].content_hash = req_img_hashes[i] ? req_img_hashes[i] : 1ull;
-      }
       rt.cached_img_hashes = std::move(req_img_hashes);
       rt.cached_img_results = req_img_results;
     } catch (const std::exception& e) {

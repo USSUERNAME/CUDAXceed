@@ -296,23 +296,34 @@ bool df_try_upload_concat2_fitq_sp(const vx::gguf::ModelFiles& mf,
   return true;
 }
 
-bool df_try_upload_vtq_ffn_tp2_shards(const vx::gguf::ModelFiles& mf,
-                                      const std::string& p, int n_ff, int n_embd,
-                                      int dev0, int dev1,
-                                      DeviceWeight2D& out_gu0, DeviceWeight2D& out_dn0,
-                                      DeviceWeight2D& out_gu1, DeviceWeight2D& out_dn1) {
+bool df_can_shard_vtq_ffn_tp2_layer(const vx::gguf::ModelFiles& mf,
+                                    const std::string& p, int n_ff, int n_embd) {
+  if ((n_ff % 256) != 0 || (n_embd % 128) != 0 || n_ff <= 0 || n_embd <= 0) return false;
   const auto* tg = mf.tensor(p + "ffn_gate.weight");
   const auto* tu = mf.tensor(p + "ffn_up.weight");
   const auto* td = mf.tensor(p + "ffn_down.weight");
   if (!tg || !tu || !td) return false;
   if (tg->type != tu->type || !df_is_vtq(tg->type) || !df_is_vtq(td->type)) return false;
-  if ((n_ff % 256) != 0 || (n_embd % 128) != 0) return false;
   if (tg->shape.size() != 2 || tu->shape.size() != 2 || td->shape.size() != 2) return false;
   if (static_cast<int>(tg->shape[0]) != n_embd || static_cast<int>(tg->shape[1]) != n_ff ||
       static_cast<int>(tu->shape[0]) != n_embd || static_cast<int>(tu->shape[1]) != n_ff ||
       static_cast<int>(td->shape[0]) != n_ff   || static_cast<int>(td->shape[1]) != n_embd) {
     return false;
   }
+  const size_t dn_full_rb = vx::quant::row_bytes(td->type, n_ff);
+  const size_t dn_half_rb = vx::quant::row_bytes(td->type, n_ff / 2);
+  return dn_half_rb * 2 == dn_full_rb;
+}
+
+bool df_try_upload_vtq_ffn_tp2_shards(const vx::gguf::ModelFiles& mf,
+                                      const std::string& p, int n_ff, int n_embd,
+                                      int dev0, int dev1,
+                                      DeviceWeight2D& out_gu0, DeviceWeight2D& out_dn0,
+                                      DeviceWeight2D& out_gu1, DeviceWeight2D& out_dn1) {
+  if (!df_can_shard_vtq_ffn_tp2_layer(mf, p, n_ff, n_embd)) return false;
+  const auto* tg = mf.tensor(p + "ffn_gate.weight");
+  const auto* tu = mf.tensor(p + "ffn_up.weight");
+  const auto* td = mf.tensor(p + "ffn_down.weight");
 
   const int half_ff = n_ff / 2;
   const size_t gu_rb = vx::quant::row_bytes(tg->type, n_embd);
@@ -322,7 +333,6 @@ bool df_try_upload_vtq_ffn_tp2_shards(const vx::gguf::ModelFiles& mf,
 
   const size_t dn_full_rb = vx::quant::row_bytes(td->type, n_ff);
   const size_t dn_half_rb = vx::quant::row_bytes(td->type, half_ff);
-  if (dn_half_rb * 2 != dn_full_rb) return false;
   const int dn_half_nb = half_ff / 128;
   const size_t dn_shard_b = static_cast<size_t>(n_embd) * dn_half_rb;
 
@@ -3558,7 +3568,14 @@ struct DFlashDrafter::Impl {
     {
       const char* ef = std::getenv("VXD_DFLASH_TP2_FFN");
       const bool env_on = !ef || std::atoi(ef) != 0;
-      if (env_on && target.tp_world() == 2 && tp_rank == 0 && max_slots == 1 &&
+      const auto env_chain2_on = []() -> bool {
+        for (const char* k : {"AXD_DFLASH2_CHAIN2", "BXD_DFLASH2_CHAIN2", "VXD_DFLASH2_CHAIN2"}) {
+          const char* v = std::getenv(k);
+          if (v && v[0] != '\0') return std::atoi(v) != 0;
+        }
+        return false;
+      };
+      if (env_on && !env_chain2_on() && target.tp_world() == 2 && tp_rank == 0 && max_slots == 1 &&
           fitq_uses_wmma && use_wmma_fp16 &&
           !vx::arch::ada::device_uses_adapair_s8() &&
           (spec.n_ff % 256 == 0) && (spec.n_embd % 128 == 0)) {
@@ -3567,19 +3584,10 @@ struct DFlashDrafter::Impl {
         if (d1 >= 0 && d1 != device &&
             cudaDeviceCanAccessPeer(&can01, d1, device) == cudaSuccess && can01 != 0 &&
             cudaDeviceCanAccessPeer(&can10, device, d1) == cudaSuccess && can10 != 0) {
-          const int half_ff = spec.n_ff / 2;
           bool all_vtq_ok = (spec.n_layer > 0);
           for (int l = 0; l < spec.n_layer; ++l) {
             const std::string pl = "blk." + std::to_string(l) + ".";
-            const auto* tg = mf.tensor(pl + "ffn_gate.weight");
-            const auto* tu = mf.tensor(pl + "ffn_up.weight");
-            const auto* td = mf.tensor(pl + "ffn_down.weight");
-            if (!tg || !tu || !td || tg->type != tu->type || !df_is_vtq(tg->type) || !df_is_vtq(td->type) ||
-                tg->shape.size() != 2 || tu->shape.size() != 2 || td->shape.size() != 2 ||
-                static_cast<int>(tg->shape[0]) != spec.n_embd || static_cast<int>(tg->shape[1]) != spec.n_ff ||
-                static_cast<int>(tu->shape[0]) != spec.n_embd || static_cast<int>(tu->shape[1]) != spec.n_ff ||
-                static_cast<int>(td->shape[0]) != spec.n_ff   || static_cast<int>(td->shape[1]) != spec.n_embd ||
-                vx::quant::row_bytes(td->type, half_ff) * 2 != vx::quant::row_bytes(td->type, spec.n_ff)) {
+            if (!df_can_shard_vtq_ffn_tp2_layer(mf, pl, spec.n_ff, spec.n_embd)) {
               all_vtq_ok = false;
               break;
             }
@@ -6384,7 +6392,7 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
                                                  int tail_draft_count,
                                                  int32_t* tail_tokens_out,
                                                  DFlashProposal* tail_proposal_out) {
-  if (tail_draft_count <= 0 || prefix_draft_tokens.empty()) return;
+  if (tail_draft_count <= 0 || prefix_draft_tokens.empty() || impl_->tp2_ffn.valid) return;
   const int k_pfx = 1 + static_cast<int>(prefix_draft_tokens.size());
   if (k_pfx >= engine::kMaxSpecWindow) return;
   const int n_draft = std::min({tail_draft_count, impl_->spec.block_size - 1, engine::kMaxSpecWindow - k_pfx});
