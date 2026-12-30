@@ -7246,7 +7246,12 @@ inline void launch_flash_attention(
             // Target ~3 CTAs/SM wave saturation on Volta (`base_ctas * n_splits ~= 3 * SMs`), capped by tile count.
             want_s = (3 * cached_sms + base_ctas - 1) / std::max(1, base_ctas);
             if (is_sliding && sliding_window > 0) {
+              static const int swa_max_splits = []() {
+                const char* s = std::getenv("VXD_SM70_SWA_MAX_SPLITS");
+                return (s && s[0]) ? std::max(0, std::atoi(s)) : 0;
+              }();
               want_s = std::min(want_s, std::max(1, (sliding_window + 31) / 32));
+              if (swa_max_splits > 0) want_s = std::min(want_s, swa_max_splits);
             }
           }
           if (d_prefix_len_ptr == nullptr) {

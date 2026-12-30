@@ -7714,6 +7714,8 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_32r_sm70<VTYPE, OutSeg4>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m32_sm70<VTYPE, OutSeg4, false, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m32_sm70<VTYPE, OutSeg4, true, true>,
@@ -7912,7 +7914,14 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
         }
       }
     } else if (mn <= 16) {
-      if (S <= 1) {
+      static const int use_m16_32r = []() {
+        const char* e = std::getenv("VXD_VTQ_M16_32R");
+        return (e && *e) ? std::atoi(e) : 1;
+      }();
+      if (use_m16_32r && aligned8 && (N & 31) == 0 && N >= 4096 && N < 16384 && K >= 2048) {
+        vtq_gpu::k_vtq_qp_tc_m16_32r_sm70<VTYPE, OutSeg4><<<n_tiles_32, 128, 0, stream>>>(
+            d_w_qp, N, K, x_sub, mn, sub_segs, accumulate);
+      } else if (S <= 1) {
         if (aligned8) {
           vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_64, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
