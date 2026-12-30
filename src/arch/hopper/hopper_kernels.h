@@ -246,6 +246,35 @@ void hopper_pack_q8_0_concat_q8s(
     uint8_t* dst,
     int ncols);
 
+// Native Hopper sm_90a Warp-Cooperative GQA-Shared Paged Decode Attention (`D = 128`, `M_seq = 1`,
+// single-seq `C=1` or multi-seq batched `C=1..128`, INT8/FP16 KV, Paged/Contig, SWA, Softcap, Split-KV, PDL).
+// `d_seqs_raw`: nullptr for single-seq `M=1` mode, or `const BatchSeqDesc*` (`4 x int32_t`) for batched mode.
+bool hopper_launch_paged_decode_gqa_d128(
+    bool kv_int8,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    const void* d_seqs_raw,
+    int n_seqs,
+    int total_M,
+    int prefix_len_single,
+    const int32_t* d_prefix_len_ptr,
+    int n_head,
+    int n_head_kv,
+    float attn_scale,
+    float softcap,
+    bool is_sliding,
+    int sliding_window,
+    int kv_ring_cap,
+    const int32_t* d_positions,
+    const int32_t* d_kv_slots,
+    float* d_attn_out,
+    const void* d_k_scale,
+    const void* d_v_scale,
+    const int32_t* d_block_tables,
+    int block_table_stride,
+    cudaStream_t stream);
+
 bool hopper_launch_q8s_linear(
     const uint8_t* d_w_q8s,
     int N,

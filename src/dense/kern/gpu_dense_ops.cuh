@@ -7308,7 +7308,21 @@ inline void launch_flash_attention(
     return;
   }
 
-  // 4) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
+  // 4) Native Hopper sm_90a Warp-Cooperative GQA-Shared Paged Decode Attention (`M == 1`, `D == 128`, `GQA in {1,2,4,8}`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_vision_block_id == nullptr && d_tree_mask == nullptr && defer_combine == nullptr &&
+      cached_cc_full == 90 && head_dim == 128 && M == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            /*d_seqs_raw=*/nullptr, /*n_seqs=*/1, /*total_M=*/1, prefix_len, d_prefix_len_ptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 4b) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
   // Exact M=1 vs M=16 parity + 4x-32x GQA KV reuse + Split-KV (up to 16 splits) + Paged KV + 100% CUDA-Graph safe!
   if (d_vision_block_id == nullptr && cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
@@ -8830,7 +8844,22 @@ inline void launch_flash_attention_batch(
       if (fast_f16 ? run_bpf_d512_sm75.template operator()<true>() : run_bpf_d512_sm75.template operator()<false>()) return;
     }
   }
-  // 2) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
+  // 2) Native Hopper sm_90a Batched Multi-Sequence Pure-AR Paged Decode Attention (`max_seq_toks == 1`, `D == 128`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_tree_mask == nullptr && defer_combine == nullptr && cached_cc_full == 90 &&
+      head_dim == 128 && n_seqs >= 1 && max_seq_toks == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    static_assert(sizeof(BatchSeqDesc) == 16, "BatchSeqDesc must match HopperDecodeSeqDesc");
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            d_seqs, n_seqs, total_M, max_prefix_len, /*d_prefix_len_ptr=*/nullptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 2b) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
   if (cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
