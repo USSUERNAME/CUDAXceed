@@ -6,6 +6,65 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.1.2] - 2026-12-30 — Hopper `sm_90a` Qwen3-8B Roofline Saturation, FITQ 2.0 `plain8` Tensor Core Prefill (`#28`), Paged KV Admission Control & 6-Shard CI Hardening
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.1.2.md](docs/RELEASE_NOTES_v1.1.2.md)** ([한국어](docs/RELEASE_NOTES_v1.1.2.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.1.2.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.1.2.ja.md))
+
+### English
+
+- **Hopper `sm_90a` `Qwen3-8B-Q8_0` Physical-Roofline Saturation (`1× H100 80GB SXM5`, PR `#34`)**:
+  - Added Q8S packed Hopper WGMMA (`hopper_q8s_sm90.cuh`), warp-specialized FA3 `D=128` (`WS3`, `583.9 TFLOPS = 91.7%` overlap ceiling), and `gemv_v2` (`2,683 GB/s = 87.5%` Atlas HBM3 Read, `lm_head` `96.1%`), with `0 B` spills and `kcheck 0 failure(s)`.
+  - Verified H100 `sparkdash` (`FP16-KV`, `T=0.0`, Best-of-3): `C=1` Pure-AR `252.83–255.48 tok/s` (lossless Suffix-Spec up to `396.50 tok/s`, `E[τ]=1.70`); Pure Prefill `4K 45,308.8` / `16K 34,941.7` / `32K 26,573.3 tok/s`; Batched Serve `structured_c16` `C=128` **`13,065.27`** (`pure_dec 14,451.03 tok/s`).
+- **FITQ 2.0 `plain8` Strip-Unpack FP16 cuBLAS Tensor Core Prefill (`#28`)**:
+  - Routed `launch_fitq2_plain8_linear` (`R >= 65`, `b_a8 == 128`, `sm_70..sm_120a`, `!exact_mode && !det_mode`) onto `fitq2_unpack_plain8_strip_f16_kernel` + cuBLAS FP16 Tensor Core GEMM (`launch_fitq2_plain8_strip_cublas_prefill`) with fused `inv_rot128` epilogue and `0` extra VRAM (reusing the shared `Fitq2StripSlab`). Resolves the ALU `dp4a` bottleneck on FITQ 2.0 `plain8` matrices (e.g., `Muse-Glimmer-1.5-30B-FITQ2` `layers.39..51.self_attn.o_proj`, verified by `@freshminty00` on CMP 170HX `sm_80`). Added `M=96/141` (`rot_out=128` with `add_to_y=false/true`, `rot_out=1`, and `det_mode=true`) regression coverage in `vx dense kcheck --fitq2`.
+- **Dense Continuous-Batching Reliability under High-Concurrency Long-Context Bursts**:
+  - Added Paged KV-aware admission control (`paged_kv_admission_allows` / `paged_kv_decode_reserve_blocks` in `batch_scheduler.{h,cpp}` + host unit tests in `test_axd_host.cpp`) so excess long-context requests wait cleanly in `pending_jobs_` instead of over-admitting slots past physical Paged KV capacity and triggering mid-flight HTTP 503 preemptions (while always admitting the head request when idle).
+  - Raised `OpenAIServer` concurrent client cap (`kMaxConcurrentClients: 128 → 512`) and socket listen backlog (`32 → 256`) in `src/dense/server/openai_server.cpp` so high-concurrency bursts do not drop connections before reaching `ContinuousBatchScheduler`.
+- **CI & Container Build Reliability**:
+  - Expanded 7-arch CUDA 12.9 CI compilation in `docker-ghcr.yml` and `release.yml` from 4 shards (`ninja -j 2`) to 6 shards (`ninja -j 1`, `-DVX_NVCC_THREADS=2`) with updated `hopper_kernels.cu.o` LPT weight (`950`) in `scripts/ci_cuda_shard.py` to prevent `exit 137` OOM kills on 16 GB GitHub runners.
+
+### 한국어
+
+- **Hopper `sm_90a` `Qwen3-8B-Q8_0` 물리 상한 포화 (`1× H100 80GB SXM5`, PR `#34`)**:
+  - Q8S 패킹 Hopper WGMMA (`hopper_q8s_sm90.cuh`), 워프 특화 FA3 `D=128` (`WS3`, `583.9 TFLOPS = 91.7%` 오버랩 천장), `gemv_v2` (`2,683 GB/s = 87.5%` Atlas HBM3 읽기, `lm_head` `96.1%`)를 `0 B` 스필 및 `kcheck 0 failure(s)`로 통합했습니다.
+  - H100 `sparkdash` (`FP16-KV`, `T=0.0`, 3회 중 최고치): `C=1` 순정 AR `252.83–255.48 tok/s` (무손실 Suffix-Spec 최대 `396.50 tok/s`, `E[τ]=1.70`), 순수 프리필 `4K 45,308.8` / `16K 34,941.7` / `32K 26,573.3 tok/s`, 배치 서빙 `structured_c16` `C=128` **`13,065.27`** (`pure_dec 14,451.03 tok/s`).
+- **FITQ 2.0 `plain8` 스트립 언팩 FP16 cuBLAS Tensor Core 프리필 (`#28`)**:
+  - `launch_fitq2_plain8_linear` (`R >= 65`, `b_a8 == 128`, `sm_70..sm_120a`, `!exact_mode && !det_mode`)를 공유 `Fitq2StripSlab`(추가 VRAM `0`) 기반 `fitq2_unpack_plain8_strip_f16_kernel` + cuBLAS FP16 Tensor Core GEMM(`launch_fitq2_plain8_strip_cublas_prefill`) 및 융합 `inv_rot128` 에필로그로 연결했습니다. `Muse-Glimmer-1.5-30B-FITQ2`의 `plain8` 행렬(`layers.39..51.self_attn.o_proj`, `@freshminty00` CMP 170HX `sm_80` 프로파일링 제보) ALU `dp4a` 병목을 해소하고 `vx dense kcheck --fitq2`에 `M=96/141` (`rot_out=128` `add_to_y=false/true`, `rot_out=1` 및 `det_mode=true`) 회귀 검증을 추가했습니다.
+- **고동시성 장문 버스트 환경의 Dense 연속 배칭 안정화**:
+  - `batch_scheduler.{h,cpp}`에 Paged KV 용량 인식 입장 제어(`paged_kv_admission_allows` / `paged_kv_decode_reserve_blocks`, `test_axd_host.cpp` 단위 테스트 포함)를 도입해, 물리 Paged KV 풀을 초과하는 장문 동시 요청이 슬롯에 과입장되어 중도 HTTP 503 선점이 발생하지 않고 대기열에서 안전하게 대기하도록 개선했습니다(유휴 시 선두 요청은 항상 입장).
+  - `src/dense/server/openai_server.cpp`의 동시 클라이언트 상한(`kMaxConcurrentClients: 128 → 512`)과 소켓 리슨 백로그(`32 → 256`)를 상향해 200+ 동시 스트리밍 버스트에서 스케줄러 도달 전 연결 거절이 발생하지 않도록 했습니다.
+- **CI 및 컨테이너 빌드 OOM 방지**:
+  - `docker-ghcr.yml`과 `release.yml`의 7-아키텍처 CUDA 12.9 샤드 빌드를 4샤드(`ninja -j 2`)에서 6샤드(`ninja -j 1`, `-DVX_NVCC_THREADS=2`)로 전환하고 `scripts/ci_cuda_shard.py`의 `hopper_kernels.cu.o` LPT 가중치를 `950`으로 보정해 16 GB GitHub 러너의 `exit 137` OOM을 방지했습니다.
+
+### 简体中文
+
+- **Hopper `sm_90a` `Qwen3-8B-Q8_0` 物理屋顶线饱和优化（`1× H100 80GB SXM5`，PR `#34`）**：
+  - 集成 Q8S 打包 Hopper WGMMA（`hopper_q8s_sm90.cuh`）、Warp 特化 FA3 `D=128`（`WS3`，`583.9 TFLOPS = 91.7%` 重叠上限）及 `gemv_v2`（`2,683 GB/s = 87.5%` Atlas HBM3 读带宽，`lm_head` `96.1%`），`0 B` 溢出并通过 `kcheck 0 failure(s)`。
+  - H100 `sparkdash` 实测（`FP16-KV`，`T=0.0`，Best-of-3）：`C=1` 纯 AR `252.83–255.48 tok/s`（无损 Suffix-Spec 最高 `396.50 tok/s`，`E[τ]=1.70`）；纯预填充 `4K 45,308.8` / `16K 34,941.7` / `32K 26,573.3 tok/s`；批处理 `structured_c16` `C=128` 达 **`13,065.27`**（`pure_dec 14,451.03 tok/s`）。
+- **FITQ 2.0 `plain8` 条带解包 FP16 cuBLAS Tensor Core 预填充（`#28`）**：
+  - 将 `launch_fitq2_plain8_linear`（`R >= 65`、`b_a8 == 128`、`sm_70..sm_120a`、`!exact_mode && !det_mode`）接入复用共享 `Fitq2StripSlab`（零额外显存）的 `fitq2_unpack_plain8_strip_f16_kernel` + cuBLAS FP16 Tensor Core GEMM（`launch_fitq2_plain8_strip_cublas_prefill`）与融合 `inv_rot128` 尾声。消除 FITQ 2.0 `plain8` 矩阵（如 `@freshminty00` 在 CMP 170HX `sm_80` 上剖析反馈的 `Muse-Glimmer-1.5-30B-FITQ2` `layers.39..51.self_attn.o_proj`）的 ALU `dp4a` 瓶颈，并在 `vx dense kcheck --fitq2` 中新增 `M=96/141`（`rot_out=128` `add_to_y=false/true`、`rot_out=1` 及 `det_mode=true`）回归测试。
+- **高并发长上下文突发下的 Dense 连续批处理可靠性修复**：
+  - 在 `batch_scheduler.{h,cpp}` 中新增感知 Paged KV 容量的准入控制（`paged_kv_admission_allows` / `paged_kv_decode_reserve_blocks`，含 `test_axd_host.cpp` 单元测试），避免长上下文请求超额进入槽位导致中途 HTTP 503 KV 抢占，使超出物理块预算的请求在队列中安全等待（空闲时始终放行队首请求）。
+  - 将 `src/dense/server/openai_server.cpp` 的并发连接上限（`kMaxConcurrentClients: 128 → 512`）和监听队列（`32 → 256`）提升，防止高并发突发在进入调度器前被提前拒绝。
+- **CI 与容器构建防 OOM 加固**：
+  - 将 `docker-ghcr.yml` 和 `release.yml` 的 7 架构 CUDA 12.9 分片编译由 4 分片（`ninja -j 2`）调整为 6 分片（`ninja -j 1`、`-DVX_NVCC_THREADS=2`），并在 `scripts/ci_cuda_shard.py` 中将 `hopper_kernels.cu.o` LPT 权重更新为 `950`，防止 16 GB GitHub Runner 触发 `exit 137` OOM。
+
+### 日本語
+
+- **Hopper `sm_90a` `Qwen3-8B-Q8_0` 物理ルーフライン飽和（`1× H100 80GB SXM5`、PR `#34`）**：
+  - Q8S パック Hopper WGMMA（`hopper_q8s_sm90.cuh`）、ワープ特化 FA3 `D=128`（`WS3`、`583.9 TFLOPS = 91.7%` オーバーラップ上限）、および `gemv_v2`（`2,683 GB/s = 87.5%` Atlas HBM3 読出、`lm_head` `96.1%`）を `0 B` スピル・`kcheck 0 failure(s)` で統合しました。
+  - H100 `sparkdash` 実測（`FP16-KV`、`T=0.0`、Best-of-3）：`C=1` 純 AR `252.83–255.48 tok/s`（無損失 Suffix-Spec 最大 `396.50 tok/s`、`E[τ]=1.70`）、純プリフィル `4K 45,308.8` / `16K 34,941.7` / `32K 26,573.3 tok/s`、バッチサービング `structured_c16` `C=128` **`13,065.27`**（`pure_dec 14,451.03 tok/s`）。
+- **FITQ 2.0 `plain8` ストリップ展開 FP16 cuBLAS Tensor Core プリフィル（`#28`）**：
+  - `launch_fitq2_plain8_linear`（`R >= 65`、`b_a8 == 128`、`sm_70..sm_120a`、`!exact_mode && !det_mode`）を共有 `Fitq2StripSlab`（追加 VRAM `0`）上の `fitq2_unpack_plain8_strip_f16_kernel` + cuBLAS FP16 Tensor Core GEMM（`launch_fitq2_plain8_strip_cublas_prefill`）および融合 `inv_rot128` エピローグへルーティングしました。FITQ 2.0 `plain8` 行列（`@freshminty00` 氏の CMP 170HX `sm_80` プロファイリング報告：`Muse-Glimmer-1.5-30B-FITQ2` `layers.39..51.self_attn.o_proj`）の ALU `dp4a` ボトルネックを解消し、`vx dense kcheck --fitq2` に `M=96/141`（`rot_out=128` の `add_to_y=false/true`、`rot_out=1`、および `det_mode=true`）回帰テストを追加しました。
+- **高並列長文バースト時の Dense 連続バッチング安定性改善**：
+  - `batch_scheduler.{h,cpp}` に Paged KV 残容量認識アドミッション制御（`paged_kv_admission_allows` / `paged_kv_decode_reserve_blocks`、`test_axd_host.cpp` 単体テスト付き）を追加し、物理 Paged KV プールを超える長文同時リクエストが過入場して途中 HTTP 503 プリエンプションを起こさず安全にキュー待機するよう改善しました（アイドル時は先頭リクエストを常に許可）。
+  - `src/dense/server/openai_server.cpp` の同時クライアント上限（`kMaxConcurrentClients: 128 → 512`）とリッスンバックログ（`32 → 256`）を拡張し、高並列バーストでスケジューラ到達前に接続が拒否される問題を解消しました。
+- **CI およびコンテナビルドの OOM 対策**：
+  - `docker-ghcr.yml` と `release.yml` の 7 アーキテクチャ CUDA 12.9 シャードビルドを 4 シャード（`ninja -j 2`）から 6 シャード（`ninja -j 1`、`-DVX_NVCC_THREADS=2`）へ変更し、`scripts/ci_cuda_shard.py` の `hopper_kernels.cu.o` LPT 重みを `950` に更新して 16 GB GitHub Runner での `exit 137` OOM を防止しました。
+
+---
+
 ## [1.1.1] - 2026-12-30 — Hopper `sm_90a` Cycle 11b & `2× H200` Full-VRAM Cycle 2, `DeepSeek-V4.1` True Multi-Slot Continuous Batching, `XQ v4.0` / `XQ-KV v2` & Community PRs (`#21`, `#24`)
 
 > Full 4-language release notes & benchmark tables:

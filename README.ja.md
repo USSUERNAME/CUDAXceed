@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.1.1.ja.md"><img src="https://img.shields.io/badge/Version-v1.1.1-10B981.svg" alt="Version: v1.1.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.1.2.ja.md"><img src="https://img.shields.io/badge/Version-v1.1.2-10B981.svg" alt="Version: v1.1.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="インタラクティブセットアップハブ" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator Web アプリ" /></a>
   <a href="#アーキテクチャ--モデル対応マトリクス"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ SHA-256 検証済み・投機ドラフター同梱の厳選チェックポイン
 
 | ドキュメント | 内容 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.1.2.ja.md](docs/RELEASE_NOTES_v1.1.2.ja.md)** · **[English](docs/RELEASE_NOTES_v1.1.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.2.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.2.zh-CN.md)** | `v1.1.2` パッチリリースノート：Hopper `sm_90a` `Qwen3-8B-Q8_0` 物理ルーフライン飽和（PR `#34`、`C=128` `13,065 tok/s`）、FITQ 2.0 `plain8` Tensor Core プリフィル（`#28`）、Paged KV アドミッション制御、`OpenAIServer` 高並列バースト強化および 6 シャード CI OOM 対策 |
 | **[docs/RELEASE_NOTES_v1.1.1.ja.md](docs/RELEASE_NOTES_v1.1.1.ja.md)** · **[English](docs/RELEASE_NOTES_v1.1.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.1.zh-CN.md)** | `v1.1.1` パッチリリースノート：Hopper `sm_90a` Cycle 11b・`2× H200` フル VRAM Cycle 2（`MXFP8` `667–701 TFLOPS`）、`DeepSeek-V4.1` 真のマルチスロット連続バッチ処理（`M=B` 最大 16 スロット）、`XQ v4.0`/`XQ-KV v2`、CUDA 13 自動プローブおよび `@USSUERNAME` PR（`#21`・`#24`） |
 | **[docs/RELEASE_NOTES_v1.1.0.ja.md](docs/RELEASE_NOTES_v1.1.0.ja.md)** · **[English](docs/RELEASE_NOTES_v1.1.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)** | `v1.1.0` マイナーリリースノート：ネイティブ `FITQ 2.0`、Hopper `sm_90a` + 12 フォーク構成（`HopperXceed` / `HopperXceed-Dense`）、H100 Cycle 5 ルーフライン、40-GPU Silicon Atlas Wave 1–4、Phase 1 ルーフライン、RTX 3090 7 件修正およびコミュニティ PR 3 件（`#16`、`#17`、`VoltaXceed#76`） |
 | **[docs/RELEASE_NOTES_v1.0.1.ja.md](docs/RELEASE_NOTES_v1.0.1.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** | `v1.0.1` パッチリリースノート：単一オールインワン 7-SM Linux CUDA tarball（`499.99 MiB`）、Windows 4 パック zip、コミュニティ GGUF 高速 GEMV、エージェントサービング強化・コミュニティ PR 7 件 |

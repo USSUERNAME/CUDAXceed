@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.1.1.md"><img src="https://img.shields.io/badge/Version-v1.1.1-10B981.svg" alt="Version: v1.1.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.1.2.md"><img src="https://img.shields.io/badge/Version-v1.1.2-10B981.svg" alt="Version: v1.1.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="Interactive Setup Hub" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator Web App" /></a>
   <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 
 | Document | Contents |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.1.2.md](docs/RELEASE_NOTES_v1.1.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.2.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.2.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.2.ja.md)** | `v1.1.2` patch release notes: Hopper `sm_90a` `Qwen3-8B-Q8_0` roofline saturation (PR `#34`, `C=128` `13,065 tok/s`), FITQ 2.0 `plain8` Tensor Core prefill (`#28`), Paged KV admission control, `OpenAIServer` high-concurrency burst hardening & 6-shard CI OOM fix |
 | **[docs/RELEASE_NOTES_v1.1.1.md](docs/RELEASE_NOTES_v1.1.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.1.ja.md)** | `v1.1.1` patch release notes: Hopper `sm_90a` Cycle 11b & `2× H200` Full-VRAM Cycle 2 (`MXFP8` `667–701 TFLOPS`), `DeepSeek-V4.1` true multi-slot continuous batching (`M=B` up to 16 slots), `XQ v4.0`/`XQ-KV v2`, CUDA 13 auto-probing & `@USSUERNAME` PRs (`#21`, `#24`) |
 | **[docs/RELEASE_NOTES_v1.1.0.md](docs/RELEASE_NOTES_v1.1.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.0.ja.md)** | `v1.1.0` minor release notes: native `FITQ 2.0`, Hopper `sm_90a` + 12-fork ecosystem (`HopperXceed` / `HopperXceed-Dense`), H100 Cycle 5 roofline, 40-GPU Silicon Atlas Waves 1–4, Phase 1 Roofline, 7 RTX 3090 fixes & 3 community PRs (`#16`, `#17`, `VoltaXceed#76`) |
 | **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: single all-in-one 7-arch Linux CUDA tarball (`499.99 MiB`), Windows 4-pack zips, community GGUF fast-GEMVs, agentic server hardening & 7 merged community PRs |

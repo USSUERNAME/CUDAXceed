@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.1.1.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.1.1-10B981.svg" alt="Version: v1.1.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.1.2.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.1.2-10B981.svg" alt="Version: v1.1.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="交互式配置中心" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 在线应用" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.1.2.zh-CN.md](docs/RELEASE_NOTES_v1.1.2.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.2.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.2.ja.md)** | `v1.1.2` 补丁发布说明：Hopper `sm_90a` `Qwen3-8B-Q8_0` 物理屋顶线饱和（PR `#34`，`C=128` `13,065 tok/s`）、FITQ 2.0 `plain8` Tensor Core 预填充（`#28`）、Paged KV 准入控制、`OpenAIServer` 高并发突发加固及 6 分片 CI 防 OOM 修复 |
 | **[docs/RELEASE_NOTES_v1.1.1.zh-CN.md](docs/RELEASE_NOTES_v1.1.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.1.ja.md)** | `v1.1.1` 补丁发布说明：Hopper `sm_90a` Cycle 11b 与 `2× H200` 全显存 Cycle 2（`MXFP8` `667–701 TFLOPS`）、`DeepSeek-V4.1` 真多槽连续批处理（`M=B` 最高 16 槽）、`XQ v4.0`/`XQ-KV v2`、CUDA 13 自动探测及 `@USSUERNAME` PR（`#21`、`#24`） |
 | **[docs/RELEASE_NOTES_v1.1.0.zh-CN.md](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.0.ja.md)** | `v1.1.0` 次版本发布说明：原生 `FITQ 2.0`、Hopper `sm_90a` + 12 分支生态（`HopperXceed` / `HopperXceed-Dense`）、H100 Cycle 5 屋顶线、40-GPU Silicon Atlas Wave 1–4、Phase 1 屋顶线、7 项 RTX 3090 修复与 3 个社区 PR（`#16`、`#17`、`VoltaXceed#76`） |
 | **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：单一全架构 7-SM Linux CUDA 发行包（`499.99 MiB`）、Windows 四分包 zip、社区 GGUF 高速 GEMV、智能体服务加固与 7 个社区 PR 集成 |

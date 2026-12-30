@@ -3484,7 +3484,7 @@ std::string format_req_spec_diagnostic(int spec_window,
 
 namespace {
 
-constexpr int kMaxConcurrentClients = 128;
+constexpr int kMaxConcurrentClients = 512;
 constexpr size_t kDefaultMaxHttpBodyBytes = 64u << 20;
 constexpr int kKeepAliveTimeoutMs = 15000;
 constexpr int kActiveRecvTimeoutMs = 30000;
@@ -5040,7 +5040,7 @@ bool OpenAIServer::bind_listening_socket() {
       (void)::setsockopt(cand, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 #endif
     }
-    if (::bind(cand, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0 && ::listen(cand, 32) == 0) {
+    if (::bind(cand, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0 && ::listen(cand, 256) == 0) {
       lsock = cand;
       break;
     }

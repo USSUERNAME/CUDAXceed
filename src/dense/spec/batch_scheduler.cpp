@@ -1013,21 +1013,57 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
 
 void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding) {
   while (true) {
-    // Check if any free slot is available
+    // Check if any free slot is available and count active slots for KV-budget admission control
     std::vector<int> free_slots;
     free_slots.reserve(static_cast<size_t>(max_slots_));
+    int active_slots = 0;
     for (int i = 0; i < max_slots_; ++i) {
-      if (hold_slot0_for_embedding && i == 0) continue;
-      if (slots_[static_cast<size_t>(i)].phase == SlotPhase::Idle) {
+      if (slots_[static_cast<size_t>(i)].phase != SlotPhase::Idle) {
+        ++active_slots;
+      } else if (!(hold_slot0_for_embedding && i == 0)) {
         free_slots.push_back(i);
       }
     }
     if (free_slots.empty()) return;
 
+    // Paged KV-aware admission control: compute available (free + evictable) blocks and
+    // active slots' remaining prompt + decode reserve outside `q_mu_` to avoid lock nesting.
+    bool enforce_kv_budget = false;
+    int avail_kv_blocks = 0;
+    int active_pending_blocks = 0;
+    int pool_total_blocks = 0;
+    if (active_slots > 0 && target_.uses_paged_kv()) {
+      const auto pks = target_.paged_kv_stats();
+      if (pks.blocks_total > 0) {
+        enforce_kv_budget = true;
+        pool_total_blocks = pks.blocks_total;
+        avail_kv_blocks = std::max(0, pks.blocks_free + pks.blocks_cached);
+        for (int i = 0; i < max_slots_; ++i) {
+          const ActiveSlot& as = slots_[static_cast<size_t>(i)];
+          if (as.phase == SlotPhase::Idle) continue;
+          const int plen = static_cast<int>(as.req.prompt_tokens.size());
+          const int rem_pf = std::max(0, plen - as.prefill_cursor);
+          const int rem_gen = std::max(0, as.req.max_new_tokens - as.generated_count);
+          active_pending_blocks += (rem_pf > 0) ? paged_blocks_for_len(rem_pf) : 0;
+          active_pending_blocks += paged_kv_decode_reserve_blocks(rem_gen, pool_total_blocks, engine::kKvBlockSize);
+        }
+      }
+    }
+
     PendingJob job;
     {
       std::lock_guard<std::mutex> lk(q_mu_);
       if (pending_jobs_.empty()) return;
+      if (enforce_kv_budget) {
+        const auto& head_req = pending_jobs_.front().req;
+        const int cand_pblks = paged_blocks_for_len(static_cast<int>(head_req.prompt_tokens.size()));
+        const int cand_dblks =
+            paged_kv_decode_reserve_blocks(head_req.max_new_tokens, pool_total_blocks, engine::kKvBlockSize);
+        if (!paged_kv_admission_allows(active_slots, avail_kv_blocks, active_pending_blocks,
+                                       cand_pblks, cand_dblks)) {
+          return;
+        }
+      }
       job = std::move(pending_jobs_.front());
       pending_jobs_.pop_front();
     }

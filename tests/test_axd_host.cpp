@@ -5777,6 +5777,39 @@ static void test_xq_kv2_planner_and_cli_validation() {
   std::printf(" [PASS] XQ-KV v2 Planner Validation (head_dim/FITQ/TP/PP/auto-ctx) & CLI Flag Order\n");
 }
 
+void test_paged_kv_admission_control() {
+  std::printf("Test: v1.1.2 Paged KV Admission Control Policy...\n");
+  // 1) Idle GPU always admits head request so a huge prompt can never starve/deadlock
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(/*active_slots=*/0, /*avail_blocks=*/100,
+                                                  /*active_pending=*/0, /*cand_prompt=*/2000, /*cand_dec=*/192),
+             "Idle scheduler always admits head job regardless of pool size");
+
+  // 2) Large H100 pool (460K tokens = 28,750 blocks):
+  //    Long-context rewrite_essay (12K in = 750 blks, 3K out = 188 blks):
+  //    With 24 active slots using 18,000 pinned blocks (avail = 10,750) and 24*188 = 4,512 decode reserve,
+  //    admitting slot 25 needs 4,512 + 750 + 188 = 5,450 <= 10,750 (ALLOW),
+  //    while once 30 slots are active (avail = 6,250, pending = 30*188 = 5,640),
+  //    admitting slot 31 needs 5,640 + 750 + 188 = 6,578 > 6,250 (BACKPRESSURE -> stays queued, 0 503s!)
+  const int r_large = axd::spec::paged_kv_decode_reserve_blocks(3000, 28750, 16);
+  AXD_EXPECT(r_large == 188, "Large pool reserves exact ceil(3000/16)=188 decode blocks");
+  AXD_EXPECT(axd::spec::paged_kv_decode_reserve_blocks(16384, 28750, 16) == 192,
+             "Large pool caps per-slot decode reserve at 192 blocks (3,072 tok)");
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(24, 10750, 24 * 188, 750, 188),
+             "H100 460K pool admits 25th 12K+3K slot cleanly");
+  AXD_EXPECT(!axd::spec::paged_kv_admission_allows(30, 6250, 30 * 188, 750, 188),
+             "H100 460K pool queues 31st 12K+3K slot instead of triggering 503 KV preemption");
+
+  // 3) Short-context burst (write_essay: 100 in = 7 blks, 3K out = 188 blks):
+  //    Even with 127 active slots, 127*188 + 7 + 188 = 24,071 <= 27,861 -> all 128 slots admit!
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(127, 27861, 127 * 188, 7, 188),
+             "H100 460K pool admits all 128 short-prompt write_essay slots without throttling");
+
+  // 4) Small-VRAM pool (< 4096 blocks, e.g., 16GB V100 with 2,048 blocks) caps decode reserve at 32 blocks (512 tok)
+  AXD_EXPECT(axd::spec::paged_kv_decode_reserve_blocks(4096, 2048, 16) == 32,
+             "Small-VRAM pool caps decode reserve at 32 blocks (512 tok)");
+  std::printf(" [PASS] v1.1.2 Paged KV Admission Control Policy\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -5808,6 +5841,7 @@ int main() {
     test_xq_v22_cpu_avx2_and_dflash_state();
     test_xq_kv2_planner_and_cli_validation();
     test_fitq2_dense_avx2_and_discovery();
+    test_paged_kv_admission_control();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

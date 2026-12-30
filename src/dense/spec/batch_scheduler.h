@@ -69,6 +69,30 @@ inline int compute_paged_decode_new_blocks(int cur_len, int step_adv, int kv_blo
   return std::max(0, next_blks - cur_blks);
 }
 
+// Pure host-testable Paged KV admission-control policy (`admit_pending_jobs`).
+// Keeps excess long-context requests safely queued instead of over-admitting slots past physical
+// Paged KV capacity and triggering mid-flight HTTP 503 KV preemptions.
+inline int paged_kv_decode_reserve_blocks(int rem_gen_tokens,
+                                          int pool_total_blocks,
+                                          int kv_block_size = 16) noexcept {
+  if (rem_gen_tokens <= 0 || kv_block_size <= 0) return 0;
+  const int rem_blks = (rem_gen_tokens + kv_block_size - 1) / kv_block_size;
+  const int cap_blks = (pool_total_blocks >= 4096) ? 192 : 32;
+  return std::min(rem_blks, cap_blks);
+}
+
+inline bool paged_kv_admission_allows(int active_slots,
+                                      int avail_blocks,
+                                      int active_pending_blocks,
+                                      int cand_prompt_blocks,
+                                      int cand_decode_reserve_blocks) noexcept {
+  if (active_slots <= 0) return true;  // Never starve the head request when the GPU is idle.
+  const int64_t needed = static_cast<int64_t>(std::max(0, active_pending_blocks)) +
+                         static_cast<int64_t>(std::max(1, cand_prompt_blocks)) +
+                         static_cast<int64_t>(std::max(0, cand_decode_reserve_blocks));
+  return needed <= static_cast<int64_t>(avail_blocks);
+}
+
 }  // namespace axd::spec
 
 #if defined(AXD_HAVE_CUDA)
