@@ -362,6 +362,7 @@ class HybridDenseEngine {
   int kv_xq_bits() const;
   bool uses_paged_kv() const;
   PagedKvStats paged_kv_stats() const;
+  int slot_allocated_kv_blocks(int slot_id) const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;

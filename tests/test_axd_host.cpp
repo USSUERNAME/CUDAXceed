@@ -5807,6 +5807,27 @@ void test_paged_kv_admission_control() {
   // 4) Small-VRAM pool (< 4096 blocks, e.g., 16GB V100 with 2,048 blocks) caps decode reserve at 32 blocks (512 tok)
   AXD_EXPECT(axd::spec::paged_kv_decode_reserve_blocks(4096, 2048, 16) == 32,
              "Small-VRAM pool caps decode reserve at 32 blocks (512 tok)");
+
+  // 5) Eager preallocation (`prepare_slot_for_prompt`) vs lazy TP allocation:
+  //    512-block pool; Slot A (5,632 in = 352 blks, 128 out = 8 blks) preallocates all 352 prompt blocks
+  //    so `avail = 160`, `unallocated_pf(A) = 0`, `active_pending = 8`.
+  //    Slot B (2,048 in = 128 blks, 1 out = 1 blk) needs `8 + 128 + 1 = 137 <= 160` -> ADMIT cleanly!
+  const int a_unalloc_eager = axd::spec::paged_kv_unallocated_blocks(5632, /*allocated_blocks=*/352, 16);
+  const int a_dec_res = axd::spec::paged_kv_decode_reserve_blocks(128, 512, 16);
+  AXD_EXPECT(a_unalloc_eager == 0 && a_dec_res == 8,
+             "Eager-preallocated prompt reports 0 unallocated prompt blocks (no double-counting)");
+  AXD_EXPECT(axd::spec::paged_kv_admission_allows(/*active_slots=*/1, /*avail_blocks=*/160,
+                                                  a_unalloc_eager + a_dec_res, 128, 1),
+             "512-block pool admits 2048-tok B alongside eager-preallocated 5632-tok A");
+  //    Preallocated Slot B prefill chunk (0 -> 512 tok = 32 blks) needs 0 additional blocks (no false 503!):
+  AXD_EXPECT(axd::spec::paged_kv_unallocated_blocks(512, /*allocated_blocks=*/128, 16) == 0,
+             "Preallocated prompt chunk needs 0 additional KV blocks");
+  //    Lazy TP2 backend (Slot A has only 32 blocks allocated of 352 prompt blocks -> 320 unallocated):
+  const int a_unalloc_lazy = axd::spec::paged_kv_unallocated_blocks(5632, /*allocated_blocks=*/32, 16);
+  AXD_EXPECT(a_unalloc_lazy == 320, "Lazy backend counts exact remaining unallocated prompt blocks");
+  AXD_EXPECT(!axd::spec::paged_kv_admission_allows(/*active_slots=*/1, /*avail_blocks=*/480,
+                                                   a_unalloc_lazy + a_dec_res, 200, 1),
+             "Lazy backend holds back candidate whose prompt would exceed pool after A finishes allocating");
   std::printf(" [PASS] v1.1.2 Paged KV Admission Control Policy\n");
 }
 

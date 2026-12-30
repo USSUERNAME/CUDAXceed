@@ -5718,6 +5718,11 @@ class GgufTpEngineBackend final : public EngineBackend {
     return out;
   }
 
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    st_->validate_slot_id(slot_id, "slot_allocated_kv_blocks");
+    return (st_->num_slots > 1) ? st_->kv_pool.slot_num_blocks(slot_id) : 0;
+  }
+
   int prepare_slot_prefix(int slot_id, std::span<const int32_t> prompt_tokens, bool allow_prefix_share) override {
     st_->validate_slot_id(slot_id, "prepare_slot_prefix");
     if (st_->kv_xq_bits > 0) allow_prefix_share = false;

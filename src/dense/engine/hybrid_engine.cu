@@ -6290,6 +6290,10 @@ class GgufEngineBackend final : public EngineBackend {
   PagedKvStats paged_kv_stats() const override {
     return impl_->use_paged_kv ? impl_->paged_glob.stats() : PagedKvStats{};
   }
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    validate_slot(slot_id);
+    return impl_->use_paged_kv ? static_cast<int>(impl_->paged_glob.slot_block_table(slot_id).size()) : 0;
+  }
 
   int prepare_slot_prefix(int slot_id, std::span<const int32_t> prompt_tokens, bool allow_prefix_share) override {
     validate_slot(slot_id);
@@ -7908,6 +7912,7 @@ bool HybridDenseEngine::uses_fp4_kv() const { return backend_->uses_fp4_kv(); }
 int HybridDenseEngine::kv_xq_bits() const { return backend_->kv_xq_bits(); }
 bool HybridDenseEngine::uses_paged_kv() const { return backend_->uses_paged_kv(); }
 PagedKvStats HybridDenseEngine::paged_kv_stats() const { return backend_->paged_kv_stats(); }
+int HybridDenseEngine::slot_allocated_kv_blocks(int slot_id) const { return backend_->slot_allocated_kv_blocks(slot_id); }
 int HybridDenseEngine::prepare_slot_prefix(int slot_id, std::span<const int32_t> prompt_tokens, bool allow_prefix_share) {
   return backend_->prepare_slot_prefix(slot_id, prompt_tokens, allow_prefix_share);
 }

@@ -72,6 +72,14 @@ inline int compute_paged_decode_new_blocks(int cur_len, int step_adv, int kv_blo
 // Pure host-testable Paged KV admission-control policy (`admit_pending_jobs`).
 // Keeps excess long-context requests safely queued instead of over-admitting slots past physical
 // Paged KV capacity and triggering mid-flight HTTP 503 KV preemptions.
+inline int paged_kv_unallocated_blocks(int target_len,
+                                       int allocated_blocks,
+                                       int kv_block_size = 16) noexcept {
+  if (target_len <= 0 || kv_block_size <= 0) return 0;
+  const int need_blks = (target_len + kv_block_size - 1) / kv_block_size;
+  return std::max(0, need_blks - std::max(0, allocated_blocks));
+}
+
 inline int paged_kv_decode_reserve_blocks(int rem_gen_tokens,
                                           int pool_total_blocks,
                                           int kv_block_size = 16) noexcept {

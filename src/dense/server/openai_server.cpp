@@ -5133,22 +5133,34 @@ void OpenAIServer::serve_forever() {
       continue;
     }
 
+    auto release_client = [this]() {
+      std::lock_guard<std::mutex> lk(clients_mu_);
+      if (active_clients_.fetch_sub(1) == 1) {
+        clients_cv_.notify_all();
+      }
+    };
     {
       std::lock_guard<std::mutex> lk(clients_mu_);
       active_clients_.fetch_add(1);
     }
-    std::thread([this, csock]() {
-      struct ActiveGuard {
-        OpenAIServer* self;
-        ~ActiveGuard() {
-          std::lock_guard<std::mutex> lk(self->clients_mu_);
-          if (self->active_clients_.fetch_sub(1) == 1) {
-            self->clients_cv_.notify_all();
-          }
-        }
-      } guard{this};
-      this->handle_client(static_cast<uintptr_t>(csock));
-    }).detach();
+    try {
+      std::thread([this, csock, release_client]() {
+        struct ActiveGuard {
+          decltype(release_client) fn;
+          ~ActiveGuard() { fn(); }
+        } guard{release_client};
+        this->handle_client(static_cast<uintptr_t>(csock));
+      }).detach();
+    } catch (const std::exception&) {
+      release_client();
+      try {
+        send_json_error_impl(static_cast<uintptr_t>(csock), 503, "Service Unavailable",
+                             "Unable to spawn client handler thread", false);
+      } catch (...) {
+      }
+      close_native_sock(csock);
+      continue;
+    }
   }
 
   const uintptr_t rem = listen_sock_.exchange(~static_cast<uintptr_t>(0));

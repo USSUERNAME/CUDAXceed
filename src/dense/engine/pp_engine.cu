@@ -113,6 +113,7 @@ class PipelineEngineBackend final : public EngineBackend {
   int kv_xq_bits() const override { return stages_.front()->kv_xq_bits(); }
   bool uses_paged_kv() const override { return stages_.front()->uses_paged_kv(); }
   PagedKvStats paged_kv_stats() const override { return stages_.front()->paged_kv_stats(); }
+  int slot_allocated_kv_blocks(int slot_id) const override { return stages_.front()->slot_allocated_kv_blocks(slot_id); }
   int prepare_slot_prefix(int sid, std::span<const int32_t> toks, bool allow_share) override {
     int shared = stages_.front()->prepare_slot_prefix(sid, toks, allow_share);
     for (size_t i = 1; i < stages_.size(); ++i) {

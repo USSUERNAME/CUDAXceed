@@ -1042,9 +1042,9 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           const ActiveSlot& as = slots_[static_cast<size_t>(i)];
           if (as.phase == SlotPhase::Idle) continue;
           const int plen = static_cast<int>(as.req.prompt_tokens.size());
-          const int rem_pf = std::max(0, plen - as.prefill_cursor);
+          const int alloc_blks = std::max(0, target_.slot_allocated_kv_blocks(i));
           const int rem_gen = std::max(0, as.req.max_new_tokens - as.generated_count);
-          active_pending_blocks += (rem_pf > 0) ? paged_blocks_for_len(rem_pf) : 0;
+          active_pending_blocks += paged_kv_unallocated_blocks(plen, alloc_blks, engine::kKvBlockSize);
           active_pending_blocks += paged_kv_decode_reserve_blocks(rem_gen, pool_total_blocks, engine::kKvBlockSize);
         }
       }
@@ -1054,21 +1054,12 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
     {
       std::lock_guard<std::mutex> lk(q_mu_);
       if (pending_jobs_.empty()) return;
-      if (enforce_kv_budget) {
-        const auto& head_req = pending_jobs_.front().req;
-        const int cand_pblks = paged_blocks_for_len(static_cast<int>(head_req.prompt_tokens.size()));
-        const int cand_dblks =
-            paged_kv_decode_reserve_blocks(head_req.max_new_tokens, pool_total_blocks, engine::kKvBlockSize);
-        if (!paged_kv_admission_allows(active_slots, avail_kv_blocks, active_pending_blocks,
-                                       cand_pblks, cand_dblks)) {
-          return;
-        }
-      }
       job = std::move(pending_jobs_.front());
       pending_jobs_.pop_front();
     }
 
-    // Immediate cancellation before wasting ANY GPU resources!
+    // Immediate cancellation & validation BEFORE KV budget check (outside `q_mu_`) so a cancelled
+    // head request never stalls subsequent runnable jobs or blocks its own HTTP handler thread.
     if (job.req.is_cancelled && job.req.is_cancelled()) {
       BatchJobResult res;
       res.cancelled = true;
@@ -1089,6 +1080,18 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       }
       job.handle->finish(std::move(res));
       continue;
+    }
+
+    if (enforce_kv_budget) {
+      const int cand_pblks = paged_blocks_for_len(static_cast<int>(job.req.prompt_tokens.size()));
+      const int cand_dblks =
+          paged_kv_decode_reserve_blocks(job.req.max_new_tokens, pool_total_blocks, engine::kKvBlockSize);
+      if (!paged_kv_admission_allows(active_slots, avail_kv_blocks, active_pending_blocks,
+                                     cand_pblks, cand_dblks)) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        pending_jobs_.push_front(std::move(job));
+        return;
+      }
     }
 
     // Prefix-Affinity Slot Selection: pick idle slot with longest matching prior prefix
@@ -1328,7 +1331,8 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
 
   if (target_.uses_paged_kv()) {
     const int cur_len = target_.slot_seq_len(chosen);
-    const int need_new_blks = std::max(0, paged_blocks_for_len(cur_len + chunk_len) - paged_blocks_for_len(cur_len));
+    const int alloc_blks = std::max(paged_blocks_for_len(cur_len), target_.slot_allocated_kv_blocks(chosen));
+    const int need_new_blks = paged_kv_unallocated_blocks(cur_len + chunk_len, alloc_blks, engine::kKvBlockSize);
     if (!ensure_paged_kv_headroom_or_preempt(need_new_blks, {chosen})) {
       return true;
     }
@@ -1521,8 +1525,9 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
     for (const auto& sl : slices) {
       slice_sids.push_back(sl.slot_id);
       const int cur_len = target_.slot_seq_len(sl.slot_id);
-      total_need_blks += std::max(
-          0, paged_blocks_for_len(cur_len + static_cast<int>(sl.tokens.size())) - paged_blocks_for_len(cur_len));
+      const int alloc_blks = std::max(paged_blocks_for_len(cur_len), target_.slot_allocated_kv_blocks(sl.slot_id));
+      total_need_blks += paged_kv_unallocated_blocks(
+          cur_len + static_cast<int>(sl.tokens.size()), alloc_blks, engine::kKvBlockSize);
     }
     if (!ensure_paged_kv_headroom_or_preempt(total_need_blks, slice_sids)) {
       return true;

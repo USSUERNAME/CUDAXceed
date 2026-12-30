@@ -40,6 +40,10 @@ class EngineBackend {
   virtual int kv_xq_bits() const { return 0; }
   virtual bool uses_paged_kv() const { return false; }
   virtual PagedKvStats paged_kv_stats() const { return {}; }
+  virtual int slot_allocated_kv_blocks(int slot_id) const {
+    const int sl = slot_seq_len(slot_id);
+    return (sl > 0) ? ((sl + kKvBlockSize - 1) / kKvBlockSize) : 0;
+  }
   virtual int prepare_slot_prefix(int /*slot_id*/, std::span<const int32_t> /*prompt_tokens*/, bool /*allow_prefix_share*/) { return 0; }
   virtual void commit_slot_prefix_tokens(int /*slot_id*/, std::span<const int32_t> /*tokens*/, bool /*cacheable*/) {}
   virtual void release_slot_kv(int slot_id) { reset_slot_kv(slot_id); }

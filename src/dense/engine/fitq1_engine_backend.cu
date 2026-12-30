@@ -2309,6 +2309,10 @@ class Fitq1EngineBackend final : public EngineBackend {
   PagedKvStats paged_kv_stats() const override {
     return use_paged_kv_ ? paged_glob_.stats() : PagedKvStats{};
   }
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    validate_slot(slot_id);
+    return use_paged_kv_ ? static_cast<int>(paged_glob_.slot_block_table(slot_id).size()) : 0;
+  }
 
   void upload_slot_block_table(int slot_id) {
     if (!use_paged_kv_) return;

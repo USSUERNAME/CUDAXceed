@@ -5653,10 +5653,12 @@ bool launch_fitq2_strip_cublas_prefill(
 
   const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
   const auto align_down = [](int v, int a) -> int { return (v / a) * a; };
+  constexpr int kMaxGridY = 65408;  // Largest 128-aligned value <= CUDA grid.y hardware ceiling (65,535)
   const int n_align_base = fuse_rot128 ? 128 : 16;
   auto pick_n_strip = [&](size_t raw_rows) -> int {
-    if (raw_rows >= static_cast<size_t>(N)) return N;
-    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(N)));
+    const int cap_n = std::min(N, kMaxGridY);
+    if (raw_rows >= static_cast<size_t>(cap_n)) return cap_n;
+    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(cap_n)));
     if (r_i >= 128) return align_down(r_i, 128);
     return align_down(r_i, n_align_base);
   };
@@ -5815,10 +5817,12 @@ bool launch_fitq2_plain8_strip_cublas_prefill(
 
   const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
   const auto align_down = [](int v, int a) -> int { return (v / a) * a; };
+  constexpr int kMaxGridY = 65408;  // Largest 128-aligned value <= CUDA grid.y hardware ceiling (65,535)
   const int n_align_base = fuse_rot128 ? 128 : 16;
   auto pick_n_strip = [&](size_t raw_rows) -> int {
-    if (raw_rows >= static_cast<size_t>(N)) return N;
-    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(N)));
+    const int cap_n = std::min(N, kMaxGridY);
+    if (raw_rows >= static_cast<size_t>(cap_n)) return cap_n;
+    const int r_i = static_cast<int>(std::min<size_t>(raw_rows, static_cast<size_t>(cap_n)));
     if (r_i >= 128) return align_down(r_i, 128);
     return align_down(r_i, n_align_base);
   };
@@ -5879,6 +5883,8 @@ bool launch_fitq2_plain8_strip_cublas_prefill(
     r_chunk_max = rc;
   }
 
+  const int r_chunk_cap = std::min(R, kMaxGridY);
+  if (r_chunk_max > r_chunk_cap) r_chunk_max = r_chunk_cap;
   const size_t x_rows_alloc = static_cast<size_t>(full_x_mode ? R : r_chunk_max);
   const size_t x_bytes = al256(x_rows_alloc * static_cast<size_t>(K) * sizeof(__half));
   const size_t w_bytes = al256(static_cast<size_t>(n_strip_max) * static_cast<size_t>(K) * sizeof(__half));
@@ -5913,6 +5919,12 @@ bool launch_fitq2_plain8_strip_cublas_prefill(
     const dim3 unpack_grid(unpack_bx, static_cast<unsigned>(n_strip));
     fitq2_unpack_plain8_strip_f16_kernel<<<unpack_grid, 256, 0, s>>>(
         u8_w, row_off, n_strip, K, d_w_f16);
+    const cudaError_t unpack_err = cudaGetLastError();
+    if (unpack_err != cudaSuccess) {
+      if (row_off == 0) return false;
+      vx::fail("gpu_fitq2: plain8 unpack kernel launch failed (row_off={}, n_strip={}): {}",
+               row_off, n_strip, cudaGetErrorString(unpack_err));
+    }
 
     for (int m0 = 0; m0 < R; m0 += r_chunk_max) {
       const int r_here = std::min(r_chunk_max, R - m0);

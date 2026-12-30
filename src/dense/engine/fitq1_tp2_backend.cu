@@ -1080,6 +1080,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
   bool uses_fp4_kv() const override { return kv_fp4_; }
   bool uses_paged_kv() const override { return use_paged_kv_; }
   PagedKvStats paged_kv_stats() const override { return use_paged_kv_ ? paged_glob_.stats() : PagedKvStats{}; }
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    validate_slot(slot_id);
+    return use_paged_kv_ ? static_cast<int>(paged_glob_.slot_block_table(slot_id).size()) : 0;
+  }
   const model::DenseModelSpec& spec() const override { return spec_; }
   const plan::SplitPlan& split_plan() const override { return plan_; }
   const EngineStats& stats() const override { return stats_; }
