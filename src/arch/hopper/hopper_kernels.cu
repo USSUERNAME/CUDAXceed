@@ -2215,7 +2215,9 @@ bool hopper_launch_q8s_linear_impl(
   if (wgmma_ok && M > direct_max_m && cached_hopper_q8_fp8_wgmma_enabled()) {
     static const bool kUseFp8K256 = hopper_env_bool_default_on("VX_HOPPER_Q8S_FP8_K256");
     const bool use_k256 = kUseFp8K256 && ((K & 255) == 0);
-    const int nb_sc = use_k256 ? (K >> 8) : (K >> 7);
+    // Always reserve scale scratch conservatively for Block-128 (`K >> 7`) so
+    // auto-mode K128 fallback (`eff_k256 == false`) never overlaps or overruns.
+    const int nb_sc = K >> 7;
     const size_t a_bytes = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
     const size_t sfa_bytes = al256(static_cast<size_t>(M) * static_cast<size_t>(nb_sc) * sizeof(float));
     const size_t act_scratch_bytes = a_bytes + sfa_bytes;
@@ -5252,7 +5254,7 @@ int run_hopper_sm90_kcheck(int device) {
     (void)cudaMalloc(&d_scr, scr_b);
     (void)cudaMemcpy(d_q8s, h_q8s.data(), q8s_b, cudaMemcpyHostToDevice);
 
-    double max_rel_s1 = 0.0, max_rel_s2 = 0.0, rel_prefill_256 = 1.0;
+    double max_rel_s1 = 0.0, max_rel_s2 = 0.0, rel_prefill_256 = 1.0, rel_prefill_auto_k128 = 1.0;
     bool all_ok = true;
     for (int M_t : {8, 13, 16, 32, 64, 100, 128}) {
       std::vector<float> h_x(static_cast<size_t>(M_t) * K_q);
@@ -5333,14 +5335,23 @@ int run_hopper_sm90_kcheck(int device) {
         (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
         rel_prefill_256 = eval_rel_l2(ref_pf, got);
       }
+      // Regression check: default auto-select K128 fallback sharing strip scratch (`d_scratch == nullptr`).
+      if (hopper_launch_q8s_linear_impl(d_q8s, N_tot, K_q, d_x, K_q, M_pf, seg, false, false, true,
+                                        nullptr, 0, nullptr, 128, 1, -1) &&
+          cudaDeviceSynchronize() == cudaSuccess) {
+        std::vector<float> got(ref_pf.size());
+        (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        rel_prefill_auto_k128 = eval_rel_l2(ref_pf, got);
+      }
       (void)cudaFree(d_x); (void)cudaFree(d_y);
     }
 
     (void)cudaFree(d_q8s); (void)cudaFree(d_scr);
-    const bool ok = all_ok && (max_rel_s1 < 1.5e-2) && (max_rel_s2 < 1.5e-2) && (rel_prefill_256 < 4e-2);
+    const bool ok = all_ok && (max_rel_s1 < 1.5e-2) && (max_rel_s2 < 1.5e-2) &&
+                    (rel_prefill_256 < 4e-2) && (rel_prefill_auto_k128 < 4e-2);
     if (!ok) ++failures;
-    std::printf(" [%s] Hopper sm_90a Q8S Direct INT8 WGMMA (M=8..128 S=1/2 + Strip256V2 M=256, N=388 K=1024): s1=%.2e s2=%.2e pf256=%.2e\n",
-                ok ? "PASS" : "FAIL", max_rel_s1, max_rel_s2, rel_prefill_256);
+    std::printf(" [%s] Hopper sm_90a Q8S Direct INT8 WGMMA (M=8..128 S=1/2 + Strip256V2/AutoK128 M=256, N=388 K=1024): s1=%.2e s2=%.2e pf256=%.2e pf_auto=%.2e\n",
+                ok ? "PASS" : "FAIL", max_rel_s1, max_rel_s2, rel_prefill_256, rel_prefill_auto_k128);
   }
 
   // Test 22: Pillar 4 — 3-WG Warp-Specialized Ping-Pong `kBK=128` 100% RS Hopper FA3 (`USE_TMA` FP16 + INT8-SWA+Paged+Cap + Split-KV)
