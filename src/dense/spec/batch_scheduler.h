@@ -335,9 +335,16 @@ class ContinuousBatchScheduler {
   std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
+  struct MmSpanSig {
+    int token_offset = 0;
+    int num_tokens = 0;
+    uint64_t content_hash = 0;
+    bool operator==(const MmSpanSig&) const = default;
+  };
   std::vector<ActiveSlot> slots_;
   std::vector<std::vector<int32_t>> slot_last_tokens_;
   std::vector<bool> slot_last_had_mm_;
+  std::vector<std::vector<MmSpanSig>> slot_last_mm_sigs_;
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
   int decode_rr_cursor_ = 0;

@@ -168,6 +168,7 @@ struct MultimodalEmbedSpan {
   const float* embeds_f32 = nullptr; // Host [num_tokens, n_embd] FP32 embeddings (already perception-normed)
   int hidden_size = 0;              // Must match target `spec.n_embd` when > 0
   size_t num_elems = 0;             // Total elements in `embeds_f32` buffer (>= num_tokens * n_embd when > 0)
+  uint64_t content_hash = 0;        // Non-zero image content signature for safe multimodal prefix reuse
 };
 
 struct DecodeGraphKey {

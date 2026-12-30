@@ -5817,6 +5817,9 @@ bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& rt,
         }
       }
       expand_vision_placeholders(raw_prompt_ids, out.req_img_results, rt.vision()->spec(), out.prompt_ids, out.mm_spans);
+      for (size_t i = 0; i < out.mm_spans.size() && i < req_img_hashes.size(); ++i) {
+        out.mm_spans[i].content_hash = req_img_hashes[i] ? req_img_hashes[i] : 1ull;
+      }
       rt.cached_img_hashes = std::move(req_img_hashes);
       rt.cached_img_results = out.req_img_results;
     } catch (const std::exception& e) {
@@ -5920,7 +5923,7 @@ bool OpenAIServer::run_canonical_chat(
   breq.cfg.grammar = grammar.get();
   breq.cfg.tokenizer = &tok;
   breq.cfg.mm_spans = mm_spans;
-  breq.allow_prefix_cache = mm_spans.empty();
+  breq.allow_prefix_cache = true;
   breq.on_admit = on_admit;
 
   std::atomic<bool> disconnected{false};
@@ -7759,6 +7762,9 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         }
       }
       expand_vision_placeholders(raw_prompt_ids, req_img_results, rt.vision()->spec(), prompt_ids, mm_spans);
+      for (size_t i = 0; i < mm_spans.size() && i < req_img_hashes.size(); ++i) {
+        mm_spans[i].content_hash = req_img_hashes[i] ? req_img_hashes[i] : 1ull;
+      }
       rt.cached_img_hashes = std::move(req_img_hashes);
       rt.cached_img_results = req_img_results;
     } catch (const std::exception& e) {
@@ -8022,7 +8028,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     breq.cfg.mm_spans = mm_spans;
     breq.want_logprobs = want_logprobs;
     breq.top_logprobs = top_logprobs;
-    breq.allow_prefix_cache = mm_spans.empty();
+    breq.allow_prefix_cache = true;
     breq.is_cancelled = [this, csock, stream, &stream_q, &client_disconnected]() -> bool {
       if (client_disconnected.load(std::memory_order_acquire) || stop_requested_.load(std::memory_order_acquire)) {
         return true;

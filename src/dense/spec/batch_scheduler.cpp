@@ -453,6 +453,7 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   slots_.resize(static_cast<size_t>(max_slots_));
   slot_last_tokens_.resize(static_cast<size_t>(max_slots_));
   slot_last_had_mm_.assign(static_cast<size_t>(max_slots_), false);
+  slot_last_mm_sigs_.resize(static_cast<size_t>(max_slots_));
   for (int i = 0; i < max_slots_; ++i) {
     slots_[static_cast<size_t>(i)].slot_id = i;
   }
@@ -833,11 +834,41 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
   try {
     ensure_dflash_ingest_synced();
     SpecConfig scfg = job.req.cfg;
-    const bool allow_lcp = job.req.allow_prefix_cache && scfg.mm_spans.empty() && !slot_last_had_mm_[0] &&
-                           job.req.prompt_tokens.size() > 1;
+    std::vector<MmSpanSig> cur_mm_sigs;
+    cur_mm_sigs.reserve(scfg.mm_spans.size());
+    for (const auto& sp : scfg.mm_spans) {
+      if (sp.num_tokens > 0) {
+        cur_mm_sigs.push_back(MmSpanSig{sp.token_offset, sp.num_tokens, sp.content_hash});
+      }
+    }
+    const bool allow_lcp = job.req.allow_prefix_cache && job.req.prompt_tokens.size() > 1;
     size_t lcp = 0;
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
+      auto clamp_against = [&](const std::vector<MmSpanSig>& a, const std::vector<MmSpanSig>& b) {
+        for (const auto& sa : a) {
+          if (static_cast<size_t>(sa.token_offset) >= lcp) continue;
+          if (sa.content_hash == 0) {
+            lcp = std::min(lcp, static_cast<size_t>(sa.token_offset));
+            continue;
+          }
+          if (lcp < static_cast<size_t>(sa.token_offset + sa.num_tokens)) {
+            lcp = std::min(lcp, static_cast<size_t>(sa.token_offset));
+            continue;
+          }
+          bool exact_match = false;
+          for (const auto& sb : b) {
+            if (sb == sa) { exact_match = true; break; }
+          }
+          if (!exact_match) {
+            lcp = std::min(lcp, static_cast<size_t>(sa.token_offset));
+          }
+        }
+      };
+      if (lcp > 0 && (!cur_mm_sigs.empty() || !slot_last_mm_sigs_[0].empty())) {
+        clamp_against(slot_last_mm_sigs_[0], cur_mm_sigs);
+        clamp_against(cur_mm_sigs, slot_last_mm_sigs_[0]);
+      }
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
       // VoltaXceed-Dense#10: do NOT zero Target KV `lcp` when only DFlash SWA ring rolled back past 2048;
       // `generate_speculative()` decouples Target truncate from DFlash reset + suffix re-warm cleanly.
@@ -866,13 +897,19 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
 
     // Record exact committed KV sequence for subsequent multi-turn LCP reuse
     slot_last_tokens_[0].clear();
-    slot_last_had_mm_[0] = !job.req.cfg.mm_spans.empty();
+    slot_last_had_mm_[0] = !cur_mm_sigs.empty();
+    slot_last_mm_sigs_[0].clear();
     if (out.spec.committed_kv_len > 0) {
       slot_last_tokens_[0].reserve(job.req.prompt_tokens.size() + out.spec.tokens.size());
       slot_last_tokens_[0].assign(job.req.prompt_tokens.begin(), job.req.prompt_tokens.end());
       slot_last_tokens_[0].insert(slot_last_tokens_[0].end(), out.spec.tokens.begin(), out.spec.tokens.end());
       if (static_cast<size_t>(out.spec.committed_kv_len) <= slot_last_tokens_[0].size()) {
         slot_last_tokens_[0].resize(static_cast<size_t>(out.spec.committed_kv_len));
+        for (const auto& s : cur_mm_sigs) {
+          if (s.token_offset + s.num_tokens <= out.spec.committed_kv_len) {
+            slot_last_mm_sigs_[0].push_back(s);
+          }
+        }
       } else {
         slot_last_tokens_[0].clear();
       }
@@ -907,6 +944,7 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     metrics_.requests_failed += 1;
   } catch (const std::exception& e) {
     slot_last_tokens_[0].clear();
+    slot_last_mm_sigs_[0].clear();
     out.error = e.what();
     if (is_kv_exhausted_message(out.error)) out.http_status = 503;
     std::lock_guard<std::mutex> lk(snap_mu_);
@@ -946,6 +984,7 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       ensure_dflash_ingest_synced();
       slot_last_tokens_[0].clear();
       slot_last_had_mm_[0] = false;
+      slot_last_mm_sigs_[0].clear();
       if (dflash_drafter_) dflash_drafter_->reset_slot_kv(0);
       target_.extract_embedding(emb.req.tokens, res.embedding.data(),
                                 emb.req.mean_pool, emb.req.l2_normalize);
@@ -2571,6 +2610,7 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
   } else {
     slot_last_tokens_[static_cast<size_t>(sid)].clear();
     slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+    slot_last_mm_sigs_[static_cast<size_t>(sid)].clear();
   }
 
   // Isolate GPU KV / DFlash cleanup failures so secondary CUDA exceptions can NEVER bypass
@@ -2618,6 +2658,7 @@ void ContinuousBatchScheduler::handle_kv_invalidated(const std::string& error_ms
     }
     slot_last_tokens_[static_cast<size_t>(sid)].clear();
     slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+    slot_last_mm_sigs_[static_cast<size_t>(sid)].clear();
     if (dflash_drafter_) {
       try {
         dflash_drafter_->reset_slot_kv(sid);
