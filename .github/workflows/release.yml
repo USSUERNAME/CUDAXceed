@@ -87,13 +87,13 @@ jobs:
             cudaxceed-*-linux-x86_64-host.sha256
 
   build-cuda-objs:
-    name: Compile All-7-Arch CUDA 12.9 Objects (Shard ${{ matrix.shard }}/4)
+    name: Compile All-7-Arch CUDA 12.9 Objects (Shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
@@ -112,7 +112,7 @@ jobs:
           apt-get install -y --no-install-recommends g++-13
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Compile All-7-Arch CUDA Objects (Shard ${{ matrix.shard }}/4)
+      - name: Configure & Compile All-7-Arch CUDA Objects (Shard ${{ matrix.shard }}/6)
         shell: bash
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
@@ -128,17 +128,17 @@ jobs:
             -DVX_NVCC_THREADS=2 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
-          mapfile -t SHARD_OBJS < <(python3 scripts/ci_cuda_shard.py select --build-dir build-cuda --shard "${{ matrix.shard }}" --total 4)
-          echo "Compiling ${#SHARD_OBJS[@]} .cu.o targets in shard ${{ matrix.shard }}/4"
-          ninja -C build-cuda -j 2 "${SHARD_OBJS[@]}"
+          mapfile -t SHARD_OBJS < <(python3 scripts/ci_cuda_shard.py select --build-dir build-cuda --shard "${{ matrix.shard }}" --total 6)
+          echo "Compiling ${#SHARD_OBJS[@]} .cu.o targets in shard ${{ matrix.shard }}/6"
+          ninja -C build-cuda -j 1 "${SHARD_OBJS[@]}"
           python3 scripts/ci_cuda_shard.py pack \
             --build-dir build-cuda \
             --shard "${{ matrix.shard }}" \
-            --total 4 \
+            --total 6 \
             --out "cuda-shard-${{ matrix.shard }}.tar"
           rm -rf build-cuda
 
-      - name: Upload CUDA Object Shard ${{ matrix.shard }}/4
+      - name: Upload CUDA Object Shard ${{ matrix.shard }}/6
         uses: actions/upload-artifact@v4
         with:
           name: cuda-objs-shard-${{ matrix.shard }}
@@ -168,7 +168,7 @@ jobs:
           apt-get install -y --no-install-recommends g++-13
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Download Compiled CUDA Object Shards (1..4)
+      - name: Download Compiled CUDA Object Shards (1..6)
         uses: actions/download-artifact@v4
         with:
           pattern: cuda-objs-shard-*
@@ -193,7 +193,7 @@ jobs:
           python3 scripts/ci_cuda_shard.py merge \
             --build-dir build-cuda \
             --shards-dir cuda-shards \
-            --expected-total 4
+            --expected-total 6
           rm -rf cuda-shards
           cmake --build build-cuda -j 4
           ctest --test-dir build-cuda --output-on-failure
