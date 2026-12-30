@@ -169,13 +169,13 @@ __device__ __forceinline__ void axd_prefetch_l1(const void* p) {
 #endif
 }
 
-// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped`) ----
+// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped` + Hopper PDL) ----
 static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
-    const float* __restrict__ x, int ldx,
+    const float* AXD_PDL_RESTRICT x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
-    float* __restrict__ y, int ldy,
-    float* __restrict__ y_mapped = nullptr, int ldm = 0,
-    __half* __restrict__ y_f16 = nullptr) {
+    float* AXD_PDL_RESTRICT y, int ldy,
+    float* AXD_PDL_RESTRICT y_mapped = nullptr, int ldm = 0,
+    __half* AXD_PDL_RESTRICT y_f16 = nullptr) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -194,13 +194,14 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   const bool reg_cache = vec4 && (D4 <= 2048);
   float4 x_reg[8];
   float sq = 0.0f;
+  axd_pdl_wait();
   if (reg_cache) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int i = tid + (k << 8);
       if (i < D4) {
-        const float4 v = __ldg(x4 + i);
+        const float4 v = x4[i];
         x_reg[k] = v;
         sq = __fmaf_rn(v.x, v.x, sq);
         sq = __fmaf_rn(v.y, v.y, sq);
@@ -211,7 +212,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   } else if (vec4) {
     const float4* x4 = reinterpret_cast<const float4*>(xm);
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       sq = __fmaf_rn(v.x, v.x, sq);
       sq = __fmaf_rn(v.y, v.y, sq);
       sq = __fmaf_rn(v.z, v.z, sq);
@@ -273,7 +274,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
     uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
     for (int i = tid; i < D4; i += 256) {
-      const float4 v = __ldg(x4 + i);
+      const float4 v = x4[i];
       float4 o;
       if (w4) {
         const float4 wv = __ldg(w4 + i);
@@ -307,6 +308,27 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
       if (hm) hm[i] = __float2half_rn(out_v);
     }
   }
+  axd_pdl_launch_dependents();
+}
+
+inline void launch_rmsnorm_rows(cudaStream_t stream,
+                                const float* x, int ldx,
+                                const float* w, int D, int M,
+                                float eps, bool add_unit_offset,
+                                float* y, int ldy,
+                                float* y_mapped = nullptr, int ldm = 0,
+                                __half* y_f16 = nullptr) {
+  if (M <= 0 || D <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (axd_hopper_pdl_active(stream)) {
+    (void)vx::arch::hopper::launch_kernel_pdl(
+        k_rmsnorm_rows, dim3(static_cast<unsigned>(M)), dim3(256u), 0u, stream, true,
+        x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
+    return;
+  }
+#endif
+  k_rmsnorm_rows<<<M, 256, 0, stream>>>(
+      x, ldx, w, D, eps, add_unit_offset, y, ldy, y_mapped, ldm, y_f16);
 }
 
 // ---- 1b. LayerNorm (`(x - mean) * rsqrt(var + eps) * w + b`, for GPT-2 / Falcon / OPT / Phi-2) ----
@@ -7286,7 +7308,21 @@ inline void launch_flash_attention(
     return;
   }
 
-  // 4) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
+  // 4) Native Hopper sm_90a Warp-Cooperative GQA-Shared Paged Decode Attention (`M == 1`, `D == 128`, `GQA in {1,2,4,8}`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_vision_block_id == nullptr && d_tree_mask == nullptr && defer_combine == nullptr &&
+      cached_cc_full == 90 && head_dim == 128 && M == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            /*d_seqs_raw=*/nullptr, /*n_seqs=*/1, /*total_M=*/1, prefix_len, d_prefix_len_ptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_table, 0, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 4b) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
   // Exact M=1 vs M=16 parity + 4x-32x GQA KV reuse + Split-KV (up to 16 splits) + Paged KV + 100% CUDA-Graph safe!
   if (d_vision_block_id == nullptr && cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
@@ -8808,7 +8844,22 @@ inline void launch_flash_attention_batch(
       if (fast_f16 ? run_bpf_d512_sm75.template operator()<true>() : run_bpf_d512_sm75.template operator()<false>()) return;
     }
   }
-  // 2) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
+  // 2) Native Hopper sm_90a Batched Multi-Sequence Pure-AR Paged Decode Attention (`max_seq_toks == 1`, `D == 128`):
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (d_tree_mask == nullptr && defer_combine == nullptr && cached_cc_full == 90 &&
+      head_dim == 128 && n_seqs >= 1 && max_seq_toks == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    static_assert(sizeof(BatchSeqDesc) == 16, "BatchSeqDesc must match HopperDecodeSeqDesc");
+    if (vx::arch::hopper::hopper_launch_paged_decode_gqa_d128(
+            KV_INT8, d_q, d_k_cache, d_v_cache,
+            d_seqs, n_seqs, total_M, max_prefix_len, /*d_prefix_len_ptr=*/nullptr,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride, stream)) {
+      return;
+    }
+  }
+#endif
+
+  // 2b) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
   if (cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;

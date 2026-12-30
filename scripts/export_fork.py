@@ -277,6 +277,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/hopper/hopper_nvfp4_e4m3_sm90.cuh",
     "arch/hopper/hopper_fa3_d128_sm90.cuh",
     "arch/hopper/hopper_m5_mxfp4_sm90.cuh",
+    "arch/hopper/hopper_q8s_sm90.cuh",
     "arch/hopper/hopper_pdl.cuh",
     "arch/hopper/hopper_policy.h",
     "arch/hopper/hopper_tma.cuh",
