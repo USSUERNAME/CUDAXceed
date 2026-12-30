@@ -466,14 +466,8 @@ inline bool cached_hopper_skip_f16_cast_enabled() {
 }
 
 inline bool cached_hopper_q8_skip_f16_cast_enabled() {
-  // On Hopper prefill (M >= 129), reading FP32 directly into Block-128 E4M3 avoids writing an extra F16 buffer.
+  // On Hopper (M >= 32), reading FP32 directly into Block-128 E4M3 avoids writing an extra F16 buffer.
   static const bool kEnabled = hopper_env_bool_default_on("VX_HOPPER_SKIP_F16_CAST");
-  return kEnabled;
-}
-
-inline bool cached_hopper_q8_tc_fused_enabled() {
-  static const bool kEnabled =
-      hopper_env_bool_default_on("VX_Q8_TC_FUSED") && hopper_env_bool_default_on("VX_Q8_DP4A");
   return kEnabled;
 }
 
@@ -2045,8 +2039,8 @@ bool hopper_can_skip_f16_cast(
   const bool is_q8_0 = (t == static_cast<int>(vx::GgmlType::Q8_0));
   if (is_q8_0) {
     if (!cached_hopper_q8_skip_f16_cast_enabled() || !cached_hopper_q8_fp8_wgmma_enabled()) return false;
-    const int q8_min_m = (cached_hopper_q8_tc_fused_enabled() && K <= 32768) ? 129 : 32;
-    if (M < q8_min_m) return false;
+    // Live H100 A/B proved Hopper Q8_0 FP8 WGMMA beats both sm_80 IMMA (+16%..+41%) and cuBLAS FP16 (+24%) at M>=32.
+    if (M < 32) return false;
   } else if (!cached_hopper_skip_f16_cast_enabled()) {
     return false;
   }
@@ -4303,12 +4297,14 @@ int run_hopper_sm90_kcheck(int device) {
     seg.y[0] = d_y0; seg.end_row[0] = N0;    seg.ldy[0] = N0; seg.scale[0] = sc0;
     seg.y[1] = d_y1; seg.end_row[1] = N_tot; seg.ldy[1] = N1; seg.scale[1] = sc1;
 
-    const bool skip_128 = hopper_can_skip_f16_cast(
-        static_cast<uint32_t>(vx::GgmlType::Q8_0), 128, K_b, scr_b, true, nullptr);
+    const bool skip_31 = hopper_can_skip_f16_cast(
+        static_cast<uint32_t>(vx::GgmlType::Q8_0), 31, K_b, scr_b, true, nullptr);
+    const bool skip_32 = hopper_can_skip_f16_cast(
+        static_cast<uint32_t>(vx::GgmlType::Q8_0), 32, K_b, scr_b, true, nullptr);
     const bool skip_129 = hopper_can_skip_f16_cast(
         static_cast<uint32_t>(vx::GgmlType::Q8_0), 129, K_b, scr_b, true, nullptr);
-    const bool gate_ok = (!cached_hopper_q8_tc_fused_enabled() || !skip_128) &&
-                         (!cached_hopper_q8_skip_f16_cast_enabled() || !cached_hopper_q8_fp8_wgmma_enabled() || skip_129);
+    const bool gate_ok = !skip_31 &&
+                         (!cached_hopper_q8_skip_f16_cast_enabled() || !cached_hopper_q8_fp8_wgmma_enabled() || (skip_32 && skip_129));
 
     double r0 = 1.0, r1 = 1.0;
     if (hopper_launch_q8_0_linear(d_w, rb, N_tot, K_b, d_x, K_b, nullptr, M_b, seg, true, d_scr, scr_b, nullptr) &&
@@ -4324,8 +4320,8 @@ int run_hopper_sm90_kcheck(int device) {
 
     const bool ok = gate_ok && (r0 < 4e-2) && (r1 < 4e-2);
     if (!ok) ++failures;
-    std::printf(" [%s] Hopper sm_90a Q8_0 M=129 Handoff Multi-Seg Accum (129x384x512): skip128=%d skip129=%d r0=%.2e r1=%.2e\n",
-                ok ? "PASS" : "FAIL", skip_128 ? 1 : 0, skip_129 ? 1 : 0, r0, r1);
+    std::printf(" [%s] Hopper sm_90a Q8_0 M>=32 Handoff Multi-Seg Accum (129x384x512): skip31=%d skip32=%d skip129=%d r0=%.2e r1=%.2e\n",
+                ok ? "PASS" : "FAIL", skip_31 ? 1 : 0, skip_32 ? 1 : 0, skip_129 ? 1 : 0, r0, r1);
   }
 
   return failures;

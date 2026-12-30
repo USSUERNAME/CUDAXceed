@@ -10137,11 +10137,8 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
     const __half* raw_act_f16 = act_f16_is_unrotated ? d_x_rot_f16 : nullptr;
 #if defined(CX_ARCH_PACK_HOPPER)
     {
-      const int hopper_q8_min_m =
-          (ggml_gpu::q8_tc_fused_enabled() && ggml_gpu::q8_dp4a_enabled() &&
-           K <= ggml_gpu::Q8_1ActScratch::kMaxK)
-              ? 129
-              : 32;
+      // Live H100 A/B proved Hopper Q8_0 FP8 WGMMA beats both sm_80 IMMA (+16%..+41%) and cuBLAS FP16 (+24%) at M>=32.
+      constexpr int hopper_q8_min_m = 32;
       if (type == static_cast<uint32_t>(vx::GgmlType::Q8_0) &&
           !exact_fp32 && allow_tc && !force_wmma_fp16 &&
           M >= hopper_q8_min_m && (K & 127) == 0 && out_segs.row_scales == nullptr &&

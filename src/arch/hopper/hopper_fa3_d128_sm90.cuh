@@ -55,6 +55,16 @@ __device__ __forceinline__ float hop_fast_tanhf(float x) {
 #endif
 }
 
+__device__ __forceinline__ float hop_fast_exp2f(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+#else
+  return exp2f(x);
+#endif
+}
+
 template <bool KV_INT8, bool HAS_SOFTCAP = false, bool SPLIT_KV = false>
 __global__ void __launch_bounds__(256, 2) k_hopper_fa3_d128_wgmma_sm90(
     const float* CX_PDL_RESTRICT q,
@@ -367,8 +377,8 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fa3_d128_wgmma_sm90(
 
     const float new_m0 = fmaxf(m_row0, local_max0);
     const float new_m1 = fmaxf(m_row1, local_max1);
-    const float alpha0 = (new_m0 > m_row0 && l_row0 > 0.0f) ? exp2f(m_row0 - new_m0) : 1.0f;
-    const float alpha1 = (new_m1 > m_row1 && l_row1 > 0.0f) ? exp2f(m_row1 - new_m1) : 1.0f;
+    const float alpha0 = (new_m0 > m_row0 && l_row0 > 0.0f) ? hop_fast_exp2f(m_row0 - new_m0) : 1.0f;
+    const float alpha1 = (new_m1 > m_row1 && l_row1 > 0.0f) ? hop_fast_exp2f(m_row1 - new_m1) : 1.0f;
 
     if (jt > 0 && (alpha0 != 1.0f || alpha1 != 1.0f)) {
 #pragma unroll
@@ -392,14 +402,14 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fa3_d128_wgmma_sm90(
     for (int ks = 0; ks < 4; ++ks) {
       const int i0 = ks << 1;
       const int i1 = i0 + 1;
-      const float p00 = (full_valid || (nm0_ok && s_acc[4 * i0 + 0] > -1e29f)) ? exp2f(s_acc[4 * i0 + 0] - new_m0) : 0.0f;
-      const float p01 = (full_valid || (nm0_ok && s_acc[4 * i0 + 1] > -1e29f)) ? exp2f(s_acc[4 * i0 + 1] - new_m0) : 0.0f;
-      const float p10 = (full_valid || (nm1_ok && s_acc[4 * i0 + 2] > -1e29f)) ? exp2f(s_acc[4 * i0 + 2] - new_m1) : 0.0f;
-      const float p11 = (full_valid || (nm1_ok && s_acc[4 * i0 + 3] > -1e29f)) ? exp2f(s_acc[4 * i0 + 3] - new_m1) : 0.0f;
-      const float p02 = (full_valid || (nm0_ok && s_acc[4 * i1 + 0] > -1e29f)) ? exp2f(s_acc[4 * i1 + 0] - new_m0) : 0.0f;
-      const float p03 = (full_valid || (nm0_ok && s_acc[4 * i1 + 1] > -1e29f)) ? exp2f(s_acc[4 * i1 + 1] - new_m0) : 0.0f;
-      const float p12 = (full_valid || (nm1_ok && s_acc[4 * i1 + 2] > -1e29f)) ? exp2f(s_acc[4 * i1 + 2] - new_m1) : 0.0f;
-      const float p13 = (full_valid || (nm1_ok && s_acc[4 * i1 + 3] > -1e29f)) ? exp2f(s_acc[4 * i1 + 3] - new_m1) : 0.0f;
+      const float p00 = (full_valid || (nm0_ok && s_acc[4 * i0 + 0] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i0 + 0] - new_m0) : 0.0f;
+      const float p01 = (full_valid || (nm0_ok && s_acc[4 * i0 + 1] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i0 + 1] - new_m0) : 0.0f;
+      const float p10 = (full_valid || (nm1_ok && s_acc[4 * i0 + 2] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i0 + 2] - new_m1) : 0.0f;
+      const float p11 = (full_valid || (nm1_ok && s_acc[4 * i0 + 3] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i0 + 3] - new_m1) : 0.0f;
+      const float p02 = (full_valid || (nm0_ok && s_acc[4 * i1 + 0] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i1 + 0] - new_m0) : 0.0f;
+      const float p03 = (full_valid || (nm0_ok && s_acc[4 * i1 + 1] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i1 + 1] - new_m0) : 0.0f;
+      const float p12 = (full_valid || (nm1_ok && s_acc[4 * i1 + 2] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i1 + 2] - new_m1) : 0.0f;
+      const float p13 = (full_valid || (nm1_ok && s_acc[4 * i1 + 3] > -1e29f)) ? hop_fast_exp2f(s_acc[4 * i1 + 3] - new_m1) : 0.0f;
       local_sum0 += (p00 + p01) + (p02 + p03);
       local_sum1 += (p10 + p11) + (p12 + p13);
       const __half2 h0 = __floats2half2_rn(p00, p01);

@@ -2426,6 +2426,7 @@ inline void launch_q8_0_dp4a_gemv_sm86(cudaStream_t stream,
                                        const Q8_1ActScratch* sc) {
   if (N <= 0 || K <= 0 || M <= 0 || sc == nullptr) return;
   const int nb32 = K >> 5;
+  const bool hopper_wide_sm = (q8_current_device_cc() >= 90);
   for (int m0 = 0; m0 < M; m0 += 16) {
     const int n = (M - m0 < 16) ? (M - m0) : 16;
     const float* xm = d_x + static_cast<size_t>(m0) * static_cast<size_t>(ldx);
@@ -2438,9 +2439,15 @@ inline void launch_q8_0_dp4a_gemv_sm86(cudaStream_t stream,
     const int q_grid = std::min(4096, (n * nb32 + 7) / 8);
     k_quant_f32_to_q8_1_blk32<><<<q_grid, 256, 0, stream>>>(xm, ldx, n, K, sc->d_q, sc->d_d);
     if (n <= 4) {
-      const int blocks = (N + 31) / 32;
-      k_q8_0_dp4a_gemv<4, 4, 2, OutSegT><<<blocks, 256, 0, stream>>>(
-          d_w, rb, N, K, sc->d_q, sc->d_d, n, m0, out_segs, accumulate);
+      if (hopper_wide_sm && N <= 8192) {
+        const int blocks = (N + 15) / 16;
+        k_q8_0_dp4a_gemv<4, 2, 3, OutSegT><<<blocks, 256, 0, stream>>>(
+            d_w, rb, N, K, sc->d_q, sc->d_d, n, m0, out_segs, accumulate);
+      } else {
+        const int blocks = (N + 31) / 32;
+        k_q8_0_dp4a_gemv<4, 4, 2, OutSegT><<<blocks, 256, 0, stream>>>(
+            d_w, rb, N, K, sc->d_q, sc->d_d, n, m0, out_segs, accumulate);
+      }
     } else if (n <= 8) {
       const int blocks = (N + 15) / 16;
       k_q8_0_dp4a_gemv<8, 2, 2, OutSegT><<<blocks, 256, 0, stream>>>(
@@ -3631,7 +3638,7 @@ inline void dispatch_ggml_typed_sm86(cudaStream_t stream,
         ((K & 31) == 0) && ((rb & 1u) == 0u) && (rb >= static_cast<size_t>(K >> 5) * 34u) &&
         ((reinterpret_cast<uintptr_t>(d_w) & 1u) == 0u)) {
       const int cc = q8_current_device_cc();
-      if (cc >= 80 && M >= 9 && q8_dp4a_enabled() &&
+      if (cc >= 80 && cc != 90 && M >= 9 && q8_dp4a_enabled() &&
           try_launch_q8_0_imma_s8_sm80<OutSegT>(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate)) {
         return;
       }

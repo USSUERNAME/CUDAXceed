@@ -3032,17 +3032,13 @@ struct GgufEngineImpl {
       const int cur_cc = kern::gpu::current_device_cc();
       const bool q8_fused_tc_arch =
           kern::gpu::ggml_gpu::q8_tc_fused_enabled() &&
-          (cur_cc == 70 || (cur_cc >= 80 && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
+          (cur_cc == 70 || (cur_cc >= 80 && cur_cc != 90 && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
                             K <= kern::gpu::ggml_gpu::Q8_1ActScratch::kMaxK));
       const int min_q8_f16_m = q8_fused_tc_arch ? 129 : 17;
       if (M < min_q8_f16_m) return nullptr;
     }
 #if defined(CX_ARCH_PACK_HOPPER)
-    const int hopper_min_m =
-        (is_q8_0_t && kern::gpu::ggml_gpu::q8_tc_fused_enabled() && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
-         K <= kern::gpu::ggml_gpu::Q8_1ActScratch::kMaxK)
-            ? 129
-            : 32;
+    const int hopper_min_m = 32;
     if (!cfg.force_wmma_fp16 && M >= hopper_min_m && (K & 127) == 0 && kern::gpu::current_device_cc() == 90) {
       const size_t min_scratch_b =
           (d_w_full_f16 != nullptr && w_full_f16_bytes > 0)
@@ -3180,7 +3176,7 @@ struct GgufEngineImpl {
       const int cur_cc = kern::gpu::current_device_cc();
       const bool q8_fused_tc_arch =
           kern::gpu::ggml_gpu::q8_tc_fused_enabled() &&
-          (cur_cc == 70 || (cur_cc >= 80 && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
+          (cur_cc == 70 || (cur_cc >= 80 && cur_cc != 90 && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
                             K <= kern::gpu::ggml_gpu::Q8_1ActScratch::kMaxK));
       const int ggml_tc_min_m = is_q8_0_t ? (q8_fused_tc_arch ? 129 : 17) : (is_fast_kquant_t ? 33 : 16);
       const bool skip_for_volta_q4k =
@@ -3191,11 +3187,7 @@ struct GgufEngineImpl {
           !skip_for_volta_q4k && scratch_ptr != nullptr && scratch_b > 0) {
         bool direct_fp8_from_f32 = false;
 #if defined(CX_ARCH_PACK_HOPPER)
-        const int hopper_q8_min_m =
-            (kern::gpu::ggml_gpu::q8_tc_fused_enabled() && kern::gpu::ggml_gpu::q8_dp4a_enabled() &&
-             K <= kern::gpu::ggml_gpu::Q8_1ActScratch::kMaxK)
-                ? 129
-                : 32;
+        const int hopper_q8_min_m = 32;
         if (is_q8_0_t && !cfg.force_wmma_fp16 && M >= hopper_q8_min_m && (K & 127) == 0 &&
             out_segs.row_scales == nullptr &&
             cur_cc == 90 &&
