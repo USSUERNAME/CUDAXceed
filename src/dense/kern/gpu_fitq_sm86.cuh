@@ -9999,7 +9999,8 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           bool fitq_sp = false, bool prefer_two_term = false,
                                           bool pre_quant_nvfp4 = false, bool allow_adapair = true,
                                           bool allow_imma4 = false, bool pre_quant_ada_fp8 = false,
-                                          bool allow_volta_q4k = false, bool allow_volta_mmq = false) {
+                                          bool allow_volta_q4k = false, bool allow_volta_mmq = false,
+                                          bool act_f16_is_unrotated = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
       (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4 || pre_quant_ada_fp8)) {
@@ -10131,10 +10132,39 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                 d_w_unpack_scratch, unpack_scratch_bytes)) {
       return;
     }
-    // Always pass d_x_f16 = nullptr here so FWHT/Quadpair-rotated `d_x_rot_f16` from FITQ/VTQ is never
-    // aliased as raw FP16; dispatch_ggml_standard_linear_sm86 casts clean `d_x` into scratch safely.
+    // Pass clean unrotated FP16 activations ONLY when caller explicitly certifies `act_f16_is_unrotated`
+    // so FWHT/Quadpair-rotated `d_x_rot_f16` from FITQ/VTQ is never aliased as raw FP16.
+    const __half* raw_act_f16 = act_f16_is_unrotated ? d_x_rot_f16 : nullptr;
+#if defined(CX_ARCH_PACK_HOPPER)
+    {
+      const int hopper_q8_min_m =
+          (ggml_gpu::q8_tc_fused_enabled() && ggml_gpu::q8_dp4a_enabled() &&
+           K <= ggml_gpu::Q8_1ActScratch::kMaxK)
+              ? 129
+              : 32;
+      if (type == static_cast<uint32_t>(vx::GgmlType::Q8_0) &&
+          !exact_fp32 && allow_tc && !force_wmma_fp16 &&
+          M >= hopper_q8_min_m && (K & 127) == 0 && out_segs.row_scales == nullptr &&
+          d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0 &&
+          current_device_cc() == 90) {
+        vx::arch::hopper::HopperOutSeg4 hseg{};
+        hseg.nseg = out_segs.nseg;
+        for (int s = 0; s < 4; ++s) {
+          hseg.y[s] = out_segs.y[s];
+          hseg.end_row[s] = out_segs.end_row[s];
+          hseg.ldy[s] = out_segs.ldy[s];
+          hseg.scale[s] = out_segs.scale[s];
+        }
+        if (vx::arch::hopper::hopper_launch_q8_0_linear(
+                d_w, rb, N, K, d_x, ldx, raw_act_f16, M,
+                hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+          return;
+        }
+      }
+    }
+#endif
     if (ggml_gpu::dispatch_ggml_standard_linear_sm86(
-            stream, type, d_w, rb, N, K, d_x, ldx, /*d_x_f16=*/nullptr, M, out_segs, accumulate,
+            stream, type, d_w, rb, N, K, d_x, ldx, raw_act_f16, M, out_segs, accumulate,
             exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes)) {
       return;
     }

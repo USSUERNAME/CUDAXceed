@@ -2775,14 +2775,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     int max_seq_toks = 0;
     int max_prefix_len = 0;
     int n_finished = 0;
-    uint32_t used_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& sl = slices[static_cast<size_t>(s)];
       validate_slot(sl.slot_id);
-      if ((used_mask & (1u << sl.slot_id)) != 0u) {
+      if (used_slots[static_cast<size_t>(sl.slot_id)] != 0u) {
         vx::fail("Fitq1EngineBackend::prefill_batch: duplicate slot_id {}", sl.slot_id);
       }
-      used_mask |= (1u << sl.slot_id);
+      used_slots[static_cast<size_t>(sl.slot_id)] = 1u;
       const int mc = static_cast<int>(sl.tokens.size());
       if (mc <= 0) vx::fail("Fitq1EngineBackend::prefill_batch: empty slice for slot {}", sl.slot_id);
       const int cur_seq = slot_seq_len_[static_cast<size_t>(sl.slot_id)];
@@ -3444,14 +3444,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     int total_m = 0;
     int max_seq_toks = 0;
     int max_prefix_len = 0;
-    uint32_t used_slot_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& w = windows[static_cast<size_t>(s)];
       validate_slot(w.slot_id);
-      if ((used_slot_mask & (1u << w.slot_id)) != 0u) {
+      if (used_slots[static_cast<size_t>(w.slot_id)] != 0u) {
         vx::fail("Fitq1EngineBackend::evaluate_batch: duplicate slot_id {}", w.slot_id);
       }
-      used_slot_mask |= (1u << w.slot_id);
+      used_slots[static_cast<size_t>(w.slot_id)] = 1u;
       const int mc = static_cast<int>(w.tokens.size());
       if (mc <= 0 || mc > kMaxSpecWindow) {
         vx::fail("Fitq1EngineBackend::evaluate_batch: slot {} tokens.size()={} out of [1, {}]",

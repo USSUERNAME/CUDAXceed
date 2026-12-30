@@ -2228,9 +2228,17 @@ struct GgufTpState {
     if (cfg.kv_xq_bits != 0) {
       vx::fail("Tp2Impl: --kv-mode xq{} is currently supported on single-GPU / PP models only (use --pp for multi-GPU)", cfg.kv_xq_bits);
     }
+    const bool req_fp4_kv = cfg.kv_fp4 || plan.opts.kv_fp4 || plan.opts.kv_q4_fwht;
+    if (req_fp4_kv) {
+      std::fprintf(stderr,
+                   "[TP=%d] warning: --kv-fp4/--kv-q4 is not supported by the GGUF TP=%d backend "
+                   "(supported on single-GPU, --pp, and FITQ TP=2); using %s KV cache.\n",
+                   world, world,
+                   (cfg.kv_int8_override == 0 || cfg.exact_fp32_fitq) ? "FP16" : "INT8");
+    }
     if (cfg.kv_int8_override >= 0) {
       kv_fmt = (cfg.kv_int8_override != 0) ? kKvFmtInt8 : kKvFmtFp16;
-    } else if (!cfg.exact_fp32_fitq && plan.opts.kv_fp8_or_q8) {
+    } else if (!cfg.exact_fp32_fitq && (plan.opts.kv_fp8_or_q8 || req_fp4_kv)) {
       kv_fmt = kKvFmtInt8;
     } else {
       kv_fmt = kKvFmtFp16;
@@ -6020,7 +6028,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     int32_t tokens[kMaxSpecWindow];
     int32_t positions[kMaxSpecWindow];
     int32_t slot_ids[kMaxSpecWindow];
-    uint64_t seen_mask = 0ull;
+    uint8_t seen_slots[kMaxBatchSlots] = {};
     std::vector<std::pair<int32_t, int32_t>> all_cows;
     last_batch_windows_.clear();
     int M = 0;
@@ -6031,11 +6039,10 @@ class GgufTpEngineBackend final : public EngineBackend {
       if (M + cnt > kMaxSpecWindow) {
         vx::fail("GgufTpEngineBackend::evaluate_batch: total tokens {} > {}", M + cnt, kMaxSpecWindow);
       }
-      const uint64_t bit = 1ull << static_cast<unsigned>(w.slot_id);
-      if ((seen_mask & bit) != 0ull) {
+      if (seen_slots[static_cast<size_t>(w.slot_id)] != 0u) {
         vx::fail("GgufTpEngineBackend::evaluate_batch: duplicate slot_id {}", w.slot_id);
       }
-      seen_mask |= bit;
+      seen_slots[static_cast<size_t>(w.slot_id)] = 1u;
       const int base_pos = st_->slot_seq_len[static_cast<size_t>(w.slot_id)];
       st_->check_kv_capacity(base_pos + cnt, "evaluate_batch");
       st_->kv_pool.prepare_write_range(w.slot_id, base_pos, cnt, st_->cow_scratch);

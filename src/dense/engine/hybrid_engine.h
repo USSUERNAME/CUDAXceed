@@ -34,7 +34,7 @@ namespace axd::engine {
 
 inline constexpr int kMaxSpecWindow = 32;
 inline constexpr int kPrefillChunkSize = 512;
-inline constexpr int kMaxBatchSlots = 32;
+inline constexpr int kMaxBatchSlots = 128;
 inline constexpr int kMaxBatchTokens = 256;
 
 struct EngineConfig {
@@ -44,7 +44,7 @@ struct EngineConfig {
   plan::TpLinkMode tp_link_mode = plan::TpLinkMode::Auto;
   bool tp_keep_full_head_on_rank0 = false;  // Retain full [0, n_vocab) LM head on Rank 0 for TP=1 DFlash sharing
   int max_context = 4096;
-  int max_slots = 1;            // Number of concurrent KV cache slots (1..32; >1 enables Continuous Batching)
+  int max_slots = 1;            // Number of concurrent KV cache slots (1..128; >1 enables Continuous Batching)
   int paged_kv_pool_tokens = 0; // >0 with max_slots > 1 enables Dynamic Paged KV + Zero-Copy Radix Prefix Sharing
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw

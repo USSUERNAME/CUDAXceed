@@ -220,7 +220,7 @@ class ContinuousBatchScheduler {
   ContinuousBatchScheduler(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
                            DFlashDrafter* dflash_drafter,
-                           int prefill_chunk_size = engine::kPrefillChunkSize,
+                           int prefill_chunk_size = 0,
                            size_t max_pending_jobs = 0,
                            int auto_verify_rows = 0);
   ~ContinuousBatchScheduler();
@@ -314,6 +314,8 @@ class ContinuousBatchScheduler {
   void publish_snapshots();
 
   bool is_stop_token(const BatchRequest& req, int32_t tok) const;
+  bool slot_has_stop_tokens(const BatchRequest& req) const;
+  bool slot_needs_min_tokens_mask(const ActiveSlot& slot, int pending_extra_toks = 0) const;
   bool req_has_logit_modifiers(const SpecConfig& cfg) const;
   int32_t sample_from_gpu_row(int row, ActiveSlot& slot, TokenLogprobInfo* lp_out);
   int32_t sample_from_host_logits(float* logits, ActiveSlot& slot,
@@ -325,7 +327,7 @@ class ContinuousBatchScheduler {
   DFlashDrafter* dflash_drafter_ = nullptr;
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
-  size_t max_pending_jobs_ = 64;
+  size_t max_pending_jobs_ = 1024;
   bool use_dflash_batched_ = false;
   dflash2::AdaptiveDraftKController adaptive_k_{};
   bool mixed_k_cohorts_enabled_ = true;

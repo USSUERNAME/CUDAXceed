@@ -212,7 +212,25 @@ bool hopper_launch_mxfp8_linear(
     size_t scratch_bytes,
     cudaStream_t stream);
 
-// Returns true on Hopper (`cc == 90`) when `ggml_type` (NVFP4 / MXFP4 / MXFP8) is guaranteed to enter
+// Hopper sm_90a Native FP8 E4M3 WGMMA (`128x256 V2` / `128x128 V2` + TMA + PDL) for `GgmlType::Q8_0`
+// (34 B per 32 elems: 2 B FP16 d + 32 B int8 qs -> Block-128 E4M3 strip + `d_sfb_t`).
+// Toggleable via `VX_HOPPER_Q8_FP8_WGMMA=0` (default ON for `M >= 32`).
+bool hopper_launch_q8_0_linear(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream);
+
+// Returns true on Hopper (`cc == 90`) when `ggml_type` (NVFP4 / MXFP4 / MXFP8 / Q8_0) is guaranteed to enter
 // Hopper's direct-from-FP32 FP8 WGMMA path (`k_hopper_quantize_act_e4m3_128_sm90<false>`) so callers
 // can safely omit redundant `F32 -> F16` activation casts (`VX_HOPPER_SKIP_F16_CAST=0` disables).
 // Preserves `F16` activations for `M = 1..64` on `NVFP4-SP` (`k_hopper_nvfp4_sp_m1_sm90` / `sp_tc_sm90`).

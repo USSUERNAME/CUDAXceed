@@ -4232,7 +4232,9 @@ inline void get_flash_spec_caps(size_t& out_elems, size_t& out_ml) {
   if (cached_big[dev] == 0) {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      if (prop.totalGlobalMem >= (40ull << 30)) {
+      if (prop.totalGlobalMem >= (70ull << 30)) {
+        cached_big[dev] = 16;
+      } else if (prop.totalGlobalMem >= (40ull << 30)) {
         cached_big[dev] = 4;
       } else if (prop.totalGlobalMem >= (20ull << 30)) {
         cached_big[dev] = 2;
@@ -4253,7 +4255,9 @@ inline int flash_spec_cap_splits(int total_q_rows, int head_dim, size_t max_elem
   if (total_q_rows <= 0 || head_dim <= 0) return 1;
   const size_t by_ml = max_ml / static_cast<size_t>(total_q_rows);
   const size_t by_el = max_elems / (static_cast<size_t>(total_q_rows) * static_cast<size_t>(head_dim));
-  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull) ? 64ull : 16ull;
+  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull)
+                             ? static_cast<size_t>(FlashSpecScratch::kMaxSplits)
+                             : 16ull;
   const size_t cap = std::min<size_t>({dev_cap, by_ml, by_el});
   return static_cast<int>(std::max<size_t>(1ull, cap));
 }
@@ -7209,9 +7213,13 @@ inline void launch_flash_attention(
     const char* s = std::getenv("VXD_SM70_M1_TREE");
     return (s && s[0]) ? std::atoi(s) : 2;
   }();
+  const bool sm70_m1_bypass =
+      ((sm70_m1_tree == 1 && !KV_INT8) || sm70_m1_tree >= 2) &&
+      !is_sliding && softcap == 0.0f && M == 1 && (n_head / n_head_kv) <= 8 &&
+      d_tree_mask == nullptr && d_prefix_len_ptr == nullptr && prefix_len < 256;
   if (d_vision_block_id == nullptr && cached_cc_full == 70 && head_dim == 128 &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0) &&
-      !(((sm70_m1_tree == 1 && !KV_INT8) || sm70_m1_tree >= 2) && !is_sliding && softcap == 0.0f && M == 1 && (n_head / n_head_kv) <= 8 && d_tree_mask == nullptr)) {
+      !sm70_m1_bypass) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
     constexpr int kBQ = 64;
@@ -8616,18 +8624,119 @@ inline void launch_flash_attention_batch(
     const __half* d_v_scale = nullptr,
     FlashSpecDeferCombine* defer_combine = nullptr,
     const int32_t* d_block_tables = nullptr,
-    int block_table_stride = 0) {
+    int block_table_stride = 0,
+    const BatchSeqDesc* h_seqs = nullptr) {
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
   const AxdGpuDevInfo ginfo = axd_current_gpu_info(nullptr, stream);
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
   const bool fast_f16 = ginfo.acc_f32_halved;
+  // 0-sm70) Volta sm_70 Batched Multi-Sequence Causal Prefill (`max_seq_toks >= 16`, `tree_mask == nullptr`):
+  // Dispatch each sequence in `h_seqs` through Volta native `HMMA.884` `k_flash_prefill_m8n8k4_d128_sm70` /
+  // `k_flash_prefill_wmma_gqa` instead of falling through to 1-token-per-block scalar `k_flash_tree_attention`.
+  if (cached_cc_full == 70 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks >= 16 &&
+      h_seqs != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0) && (head_dim % 16 == 0)) {
+    bool all_ok = true;
+    for (int s = 0; s < n_seqs; ++s) {
+      const BatchSeqDesc& sd = h_seqs[s];
+      if (sd.tok_count <= 0 || sd.tok_offset < 0 || sd.tok_offset + sd.tok_count > total_M ||
+          sd.prefix_len < 0 || sd.kv_base < 0) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) {
+      const bool paged_kv = (d_block_tables != nullptr && block_table_stride > 0);
+      for (int s = 0; s < n_seqs; ++s) {
+        const BatchSeqDesc& sd = h_seqs[s];
+        const size_t q_off = static_cast<size_t>(sd.tok_offset) * static_cast<size_t>(n_head) *
+                             static_cast<size_t>(head_dim);
+        const void* seq_k = d_k_cache;
+        const void* seq_v = d_v_cache;
+        const __half* seq_ks = KV_INT8 ? d_k_scale : nullptr;
+        const __half* seq_vs = KV_INT8 ? d_v_scale : nullptr;
+        const int32_t* seq_bt = nullptr;
+        if (paged_kv) {
+          seq_bt = d_block_tables + static_cast<size_t>(sd.kv_base) * static_cast<size_t>(block_table_stride);
+        } else {
+          const size_t kv_head_off = static_cast<size_t>(sd.kv_base) * static_cast<size_t>(n_head_kv);
+          if constexpr (KV_INT8) {
+            seq_k = static_cast<const int8_t*>(d_k_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_v = static_cast<const int8_t*>(d_v_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_ks = d_k_scale + kv_head_off;
+            seq_vs = d_v_scale + kv_head_off;
+          } else {
+            seq_k = static_cast<const __half*>(d_k_cache) + kv_head_off * static_cast<size_t>(head_dim);
+            seq_v = static_cast<const __half*>(d_v_cache) + kv_head_off * static_cast<size_t>(head_dim);
+          }
+        }
+        launch_flash_attention<KV_INT8>(
+            stream, d_q + q_off, seq_k, seq_v,
+            sd.tok_count, sd.prefix_len, n_head, n_head_kv, head_dim,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions ? (d_positions + sd.tok_offset) : nullptr,
+            /*d_kv_slots=*/nullptr, /*d_tree_mask=*/nullptr,
+            d_attn_out + q_off, seq_ks, seq_vs, /*d_prefix_len_ptr=*/nullptr,
+            /*defer_combine=*/nullptr, seq_bt, /*d_vision_block_id=*/nullptr);
+      }
+      return;
+    }
+  }
   // 1) Batched Multi-Sequence Causal Prefill fast paths (`max_seq_toks > 32`, `tree_mask == nullptr`, D=128/256/512)!
   if (cached_cc_full >= 75 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     if (head_dim == 128) {
+#if defined(CX_ARCH_PACK_HOPPER)
+      if (cached_cc_full == 90 && !is_sliding && max_seq_toks >= 256 && h_seqs != nullptr) {
+        bool all_eligible = true;
+        for (int s = 0; s < n_seqs; ++s) {
+          const BatchSeqDesc& sd = h_seqs[s];
+          if (sd.tok_count < 64 || sd.tok_offset < 0 || sd.tok_offset + sd.tok_count > total_M ||
+              sd.prefix_len < 0 || sd.kv_base < 0) {
+            all_eligible = false;
+            break;
+          }
+        }
+        if (all_eligible) {
+          const bool paged_kv = (d_block_tables != nullptr && block_table_stride > 0);
+          bool fa3_ok = true;
+          for (int s = 0; s < n_seqs; ++s) {
+            const BatchSeqDesc& sd = h_seqs[s];
+            const size_t q_off = static_cast<size_t>(sd.tok_offset) * static_cast<size_t>(n_head) * 128u;
+            const void* seq_k = d_k_cache;
+            const void* seq_v = d_v_cache;
+            const void* seq_ks = KV_INT8 ? static_cast<const void*>(d_k_scale) : nullptr;
+            const void* seq_vs = KV_INT8 ? static_cast<const void*>(d_v_scale) : nullptr;
+            const int32_t* seq_bt = nullptr;
+            if (paged_kv) {
+              seq_bt = d_block_tables + static_cast<size_t>(sd.kv_base) * static_cast<size_t>(block_table_stride);
+            } else {
+              const size_t kv_head_off = static_cast<size_t>(sd.kv_base) * static_cast<size_t>(n_head_kv);
+              if constexpr (KV_INT8) {
+                seq_k = static_cast<const int8_t*>(d_k_cache) + kv_head_off * 128u;
+                seq_v = static_cast<const int8_t*>(d_v_cache) + kv_head_off * 128u;
+                seq_ks = d_k_scale + kv_head_off;
+                seq_vs = d_v_scale + kv_head_off;
+              } else {
+                seq_k = static_cast<const __half*>(d_k_cache) + kv_head_off * 128u;
+                seq_v = static_cast<const __half*>(d_v_cache) + kv_head_off * 128u;
+              }
+            }
+            if (!vx::arch::hopper::hopper_launch_fa3_d128_prefill(
+                    KV_INT8, d_q + q_off, seq_k, seq_v,
+                    sd.tok_count, sd.prefix_len, n_head, n_head_kv,
+                    attn_scale, softcap, false, sliding_window, kv_ring_cap,
+                    d_attn_out + q_off, seq_ks, seq_vs, seq_bt, stream)) {
+              fa3_ok = false;
+              break;
+            }
+          }
+          if (fa3_ok) return;
+        }
+      }
+#endif
       const int tiles_per_seq = (max_seq_toks * gqa + 127) / 128;
       const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
       auto run_bpf_d128 = [&]<bool FAST_F16>() {

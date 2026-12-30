@@ -174,6 +174,31 @@ void apply_logit_modifiers_host(float* logits, int V, const SpecConfig& cfg,
   }
 }
 
+void mask_stop_tokens_host(float* logits, int V, const BatchRequest& req, bool has_grammar) {
+  if (req.cfg.ignore_eos) return;
+  auto is_stop = [&](int32_t tid) -> bool {
+    if (req.eos_id >= 0 && tid == req.eos_id) return true;
+    for (int32_t e : req.cfg.extra_eos_ids) {
+      if (e >= 0 && tid == e) return true;
+    }
+    return false;
+  };
+  if (has_grammar) {
+    bool any_non_stop_allowed = false;
+    for (int i = 0; i < V; ++i) {
+      if (logits[i] > -1e30f && !is_stop(i)) {
+        any_non_stop_allowed = true;
+        break;
+      }
+    }
+    if (!any_non_stop_allowed) return;
+  }
+  if (req.eos_id >= 0 && req.eos_id < V) logits[req.eos_id] = -1e30f;
+  for (int32_t eid : req.cfg.extra_eos_ids) {
+    if (eid >= 0 && eid < V) logits[eid] = -1e30f;
+  }
+}
+
 int32_t argmax_host(const float* logits, int V) {
   int32_t best = 0;
   float best_v = (V > 0) ? logits[0] : -1e38f;
@@ -387,13 +412,13 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
     : target_(target),
       companion_drafter_(companion_drafter),
       dflash_drafter_(dflash_drafter),
-      prefill_chunk_size_((prefill_chunk_size == engine::kPrefillChunkSize)
+      prefill_chunk_size_((prefill_chunk_size <= 0)
                               ? std::max(32, target.max_batch_tokens())
                               : std::clamp(prefill_chunk_size, 32, std::max(32, target.max_batch_tokens()))),
       max_slots_(std::max(1, target.max_slots())),
       max_pending_jobs_(max_pending_jobs > 0
                             ? max_pending_jobs
-                            : std::max<size_t>(64, static_cast<size_t>(std::max(1, target.max_slots())) * 4u)) {
+                            : std::max<size_t>(1024, static_cast<size_t>(std::max(1, target.max_slots())) * 16u)) {
   auto_verify_rows_ = auto_verify_rows;
   use_dflash_batched_ = (dflash_drafter_ != nullptr && dflash_drafter_->max_slots() >= max_slots_);
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
@@ -657,11 +682,27 @@ SchedulerMetrics ContinuousBatchScheduler::snapshot_metrics() const {
 }
 
 bool ContinuousBatchScheduler::is_stop_token(const BatchRequest& req, int32_t tok) const {
+  if (req.cfg.ignore_eos) return false;
   if (req.eos_id >= 0 && tok == req.eos_id) return true;
   for (int32_t e : req.cfg.extra_eos_ids) {
     if (e >= 0 && tok == e) return true;
   }
   return false;
+}
+
+bool ContinuousBatchScheduler::slot_has_stop_tokens(const BatchRequest& req) const {
+  if (req.cfg.ignore_eos) return false;
+  if (req.eos_id >= 0) return true;
+  for (int32_t e : req.cfg.extra_eos_ids) {
+    if (e >= 0) return true;
+  }
+  return false;
+}
+
+bool ContinuousBatchScheduler::slot_needs_min_tokens_mask(const ActiveSlot& slot, int pending_extra_toks) const {
+  return slot.req.cfg.min_tokens > 0 &&
+         (slot.generated_count + pending_extra_toks) < slot.req.cfg.min_tokens &&
+         slot_has_stop_tokens(slot.req);
 }
 
 bool ContinuousBatchScheduler::req_has_logit_modifiers(const SpecConfig& cfg) const {
@@ -683,6 +724,9 @@ int32_t ContinuousBatchScheduler::sample_from_host_logits(float* logits,
     for (int32_t t : extra_path_toks) st = cfg.grammar->advance(st, t);
     (void)cfg.grammar->mask_logits(st, logits, V);
   }
+  if (slot_needs_min_tokens_mask(slot, static_cast<int>(extra_path_toks.size()))) {
+    mask_stop_tokens_host(logits, V, slot.req, slot.has_grammar);
+  }
 
   int32_t chosen = 0;
   if (cfg.temperature <= 0.0f) {
@@ -702,6 +746,7 @@ int32_t ContinuousBatchScheduler::sample_from_gpu_row(int row, ActiveSlot& slot,
   const int V = target_.spec().n_vocab;
   const SpecConfig& cfg = slot.req.cfg;
   const bool need_host = req_has_logit_modifiers(cfg) ||
+                         slot_needs_min_tokens_mask(slot, 0) ||
                          (cfg.temperature > 0.0f && (cfg.top_p < 1.0f || cfg.top_k > 0)) ||
                          (slot.has_grammar && cfg.temperature <= 0.0f) ||
                          (slot.has_grammar && lp_out != nullptr);
@@ -1192,16 +1237,19 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
     }
   }
 
+  const bool min_tok_first = is_last_chunk && slot_needs_min_tokens_mask(slot, 0);
   const bool need_logits_last = is_last_chunk &&
                                 (slot.req.cfg.temperature > 0.0f ||
                                  slot.req.want_logprobs ||
                                  slot.has_grammar ||
-                                 req_has_logit_modifiers(slot.req.cfg));
+                                 req_has_logit_modifiers(slot.req.cfg) ||
+                                 min_tok_first);
   const bool need_host_last = need_logits_last &&
                               (req_has_logit_modifiers(slot.req.cfg) ||
                                (slot.req.cfg.temperature > 0.0f &&
-                                (slot.req.cfg.top_p < 1.0f || slot.req.cfg.top_k > 0)) ||
-                               slot.has_grammar);
+                                (slot.req.cfg.top_p < 1.0f || slot.req.cfg.top_k > 0 || min_tok_first)) ||
+                               slot.has_grammar ||
+                               (slot.req.want_logprobs && min_tok_first));
 
   if (target_.uses_paged_kv()) {
     const int cur_len = target_.slot_seq_len(chosen);
@@ -1249,7 +1297,17 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
     if (need_host_last) {
       first_tok = sample_from_host_logits(host_logits_buf_.data(), slot, {}, lp_ptr);
     } else if (need_logits_last) {
-      first_tok = sample_from_gpu_row(0, slot, lp_ptr);
+      if (min_tok_first && slot.req.cfg.temperature <= 0.0f && !slot.req.want_logprobs) {
+        if (is_stop_token(slot.req, first_tok)) {
+          const int V = target_.spec().n_vocab;
+          if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+          target_.copy_logit_row(0, host_logits_buf_.data());
+          mask_stop_tokens_host(host_logits_buf_.data(), V, slot.req, /*has_grammar=*/false);
+          first_tok = argmax_host(host_logits_buf_.data(), V);
+        }
+      } else {
+        first_tok = sample_from_gpu_row(0, slot, lp_ptr);
+      }
     }
 
     slot.res.spec.tokens.push_back(first_tok);
@@ -1354,11 +1412,13 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
     const int rem = total_prompt - s.prefill_cursor;
     const int chunk_len = std::min(rem, budget - total_toks);
     const bool is_last = (s.prefill_cursor + chunk_len == total_prompt);
+    const bool min_tok_i = is_last && slot_needs_min_tokens_mask(s, 0);
     const bool need_logits_i = is_last &&
                                (s.req.cfg.temperature > 0.0f ||
                                 s.req.want_logprobs ||
                                 s.has_grammar ||
-                                req_has_logit_modifiers(s.req.cfg));
+                                req_has_logit_modifiers(s.req.cfg) ||
+                                min_tok_i);
     const bool next_any_logits = any_needs_logits || need_logits_i;
     const int next_fin = n_finished + (is_last ? 1 : 0);
     if (next_any_logits && next_fin > logit_cap) break;
@@ -1451,7 +1511,22 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
       TokenLogprobInfo* lp_ptr = slot.req.want_logprobs ? &lp : nullptr;
       int32_t first_tok = argmax_out[i];
       if (slice_need_logits[i]) {
-        first_tok = sample_from_gpu_row(my_logit_row, slot, lp_ptr);
+        const bool greedy_min_fast = slot_needs_min_tokens_mask(slot, 0) &&
+                                     slot.req.cfg.temperature <= 0.0f &&
+                                     !slot.req.want_logprobs &&
+                                     !slot.has_grammar &&
+                                     !req_has_logit_modifiers(slot.req.cfg);
+        if (greedy_min_fast) {
+          if (is_stop_token(slot.req, first_tok)) {
+            const int V = target_.spec().n_vocab;
+            if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+            target_.copy_logit_row(my_logit_row, host_logits_buf_.data());
+            mask_stop_tokens_host(host_logits_buf_.data(), V, slot.req, /*has_grammar=*/false);
+            first_tok = argmax_host(host_logits_buf_.data(), V);
+          }
+        } else {
+          first_tok = sample_from_gpu_row(my_logit_row, slot, lp_ptr);
+        }
       }
 
       slot.res.spec.tokens.push_back(first_tok);
@@ -1551,7 +1626,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   for (int sid : dec_sids) {
     const auto& s = slots_[static_cast<size_t>(sid)];
     if (s.req.cfg.temperature > 0.0f || s.req.want_logprobs || s.has_grammar ||
-        req_has_logit_modifiers(s.req.cfg)) {
+        req_has_logit_modifiers(s.req.cfg) || slot_needs_min_tokens_mask(s, 0)) {
       any_needs_logits = true;
     }
     if (use_dflash_batched_ && s.req.cfg.window_size >= 2 &&
@@ -1647,7 +1722,8 @@ bool ContinuousBatchScheduler::step_batched_decode() {
         return true;
       }();
       if (ddtree_env && s0.slot_id == 0 && win_b0 >= 2 &&
-          !s0.req.want_logprobs && !has_mod0 && (greedy0 || gpu_samp0) &&
+          !s0.req.want_logprobs && !has_mod0 &&
+          (greedy0 || (gpu_samp0 && !slot_needs_min_tokens_mask(s0, 0))) &&
           (dflash_drafter_->block_size() - 1 <= DFlashDdTreeCandidates::kMaxDepth) &&
           (dflash_drafter_->proposal_top_k() <= DFlashDdTreeCandidates::kMaxTopK)) {
         if (dflash_ingest_pending_ && last_decode_was_multi_slot_) {
@@ -1905,7 +1981,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
 
       auto& em = emissions[static_cast<size_t>(i)];
       const int di = slot_df_idx[static_cast<size_t>(i)];
-      const bool has_mod = req_has_logit_modifiers(cfg);
+      const bool min_tok_active = slot_needs_min_tokens_mask(s, 0);
+      const bool has_mod = req_has_logit_modifiers(cfg) ||
+                           (min_tok_active && (cfg.temperature > 0.0f || s.req.want_logprobs));
       const bool use_gpu_sampling = (cfg.temperature > 0.0f) && !has_mod &&
                                     (cfg.top_p >= 1.0f) && (cfg.top_k <= 0);
 
@@ -1921,6 +1999,17 @@ bool ContinuousBatchScheduler::step_batched_decode() {
               target_.copy_logit_row(cur_node, host_logits_buf_.data());
               want = cfg.grammar->mask_logits(c1_node_states[static_cast<size_t>(cur_node)],
                                               host_logits_buf_.data(), V);
+              if (slot_needs_min_tokens_mask(s, static_cast<int>(em.new_toks.size())) &&
+                  is_stop_token(s.req, want)) {
+                mask_stop_tokens_host(host_logits_buf_.data(), V, s.req, /*has_grammar=*/true);
+                want = argmax_host(host_logits_buf_.data(), V);
+              }
+            } else if (slot_needs_min_tokens_mask(s, static_cast<int>(em.new_toks.size())) &&
+                       is_stop_token(s.req, want)) {
+              if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+              target_.copy_logit_row(cur_node, host_logits_buf_.data());
+              mask_stop_tokens_host(host_logits_buf_.data(), V, s.req, /*has_grammar=*/false);
+              want = argmax_host(host_logits_buf_.data(), V);
             }
             if (cur_node == 0 && B >= 2) {
               const double obs_p0 = std::clamp(static_cast<double>(c1_df_prop.probs[0]), 1e-4, 0.9999);
@@ -1968,19 +2057,33 @@ bool ContinuousBatchScheduler::step_batched_decode() {
           em.new_toks.push_back(bonus);
         }
       } else if (cfg.temperature <= 0.0f && !has_mod && !s.has_grammar) {
-        // Ultra-fast 100% Exact Lossless Greedy Verification (Zero host logit copy!)
-        int32_t bonus = argmax_all[static_cast<size_t>(r0)];
+        // Ultra-fast 100% Exact Lossless Greedy Verification (Zero host logit copy on non-EOS fast path!)
+        auto resolve_greedy_tok = [&](int row_idx, int emitted_so_far) -> int32_t {
+          int32_t tok = argmax_all[static_cast<size_t>(row_idx)];
+          if (slot_needs_min_tokens_mask(s, emitted_so_far) && is_stop_token(s.req, tok)) {
+            if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+            target_.copy_logit_row(row_idx, host_logits_buf_.data());
+            mask_stop_tokens_host(host_logits_buf_.data(), V, s.req, /*has_grammar=*/false);
+            tok = argmax_host(host_logits_buf_.data(), V);
+          }
+          return tok;
+        };
+        int32_t bonus = 0;
+        bool broke = false;
         for (int step = 0; step < B - 1; ++step) {
-          const int32_t pred = argmax_all[static_cast<size_t>(r0 + step)];
+          const int32_t pred = resolve_greedy_tok(r0 + step, static_cast<int>(em.new_toks.size()));
           const int32_t cand = w.tokens[static_cast<size_t>(step + 1)];
           if (pred == cand && step < max_accept_draft && !is_stop_token(s.req, cand)) {
             em.new_toks.push_back(cand);
             cm.accepted_nodes.push_back(step + 1);
-            bonus = argmax_all[static_cast<size_t>(r0 + step + 1)];
           } else {
             bonus = pred;
+            broke = true;
             break;
           }
+        }
+        if (!broke) {
+          bonus = resolve_greedy_tok(r0 + B - 1, static_cast<int>(em.new_toks.size()));
         }
         em.bonus_tok = bonus;
         em.new_toks.push_back(bonus);
@@ -2148,6 +2251,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
             JsonGrammarState st = s.grammar_state;
             for (int32_t t : em.new_toks) st = cfg.grammar->advance(st, t);
             (void)cfg.grammar->mask_logits(st, host_logits_buf_.data(), V);
+          }
+          if (slot_needs_min_tokens_mask(s, static_cast<int>(em.new_toks.size()))) {
+            mask_stop_tokens_host(host_logits_buf_.data(), V, s.req, s.has_grammar);
           }
 
           const int32_t cand = w.tokens[static_cast<size_t>(step + 1)];
@@ -2590,7 +2696,8 @@ void ContinuousBatchScheduler::worker_loop() {
       bool take_fast = false;
       {
         std::lock_guard<std::mutex> lk(q_mu_);
-        if (!pending_jobs_.empty() && !pending_jobs_.front().req.want_logprobs) {
+        if (!pending_jobs_.empty() && !pending_jobs_.front().req.want_logprobs &&
+            pending_jobs_.front().req.cfg.min_tokens <= 0) {
           single_job = std::move(pending_jobs_.front());
           pending_jobs_.pop_front();
           take_fast = true;
