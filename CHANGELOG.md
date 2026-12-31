@@ -6,6 +6,73 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.2.1] - 2027-01-01 — End-to-End Real-World Hardening (12 P0 + 17 P1 + 7 Codex R1 Fixes) & Permanent CI Regression Gates
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.2.1.md](docs/RELEASE_NOTES_v1.2.1.md)** ([한국어](docs/RELEASE_NOTES_v1.2.1.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.2.1.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.2.1.ja.md))
+
+### English
+
+- **Serving, Wire Protocol, Tokenizer & CLI Hardening**:
+  - Preserved single-token special `<tool_call>`/`</tool_call>` delimiters in Dense `TagOutputStreamParser::push_token()`, validated UTF-8 with `U+FFFD` replacement in `vx::json_escape()`, synchronized streaming `delta_token_ids` and `logprobs` across split UTF-8 tokens and unrouted SSE tails (`/v1/completions` and `/v1/chat/completions`), and emitted structured SSE/NDJSON error frames on mid-stream errors or stream cancellations.
+  - Added exact `serve::Tokenizer` pre-tokenizers (`qwen3`/`llama-bpe`/`deepseek-v3`→3-stage `HyV4`/OpenAI `gpt-2`, fail-closed on unimplemented aliases), duplicate empty token & dangling merge tolerance, and HF `tokenizer.json` gap IDs (`<SPECIAL_N>`).
+  - Fixed CLI-over-env precedence (`AXD_EXACT_FP32`, `AXD_NO_RELAX`, `VX_COMMIT_SYNC`), `cmd_run --prefill-chunk`, `cmd_bench_serve` `=false` booleans, `--parallel split` alias, `--track-opt |` splitting, catalog `/v1/models/swap` `drafter-auto=1`, Dense exact FP16 KV policy over `VX_KV_DTYPE`, and `Hy4ServeBackend` / `Qwen4Fitq2ServeBackend` device selection (`cudaSetDevice`, `"stages"`, UUID/PCI), `--slots`, `--draft auto`, and `RequestError` isolation.
+- **Multi-Slot, Multi-GPU, Prefix Cache & Hopper Hardening**:
+  - Guarded `Ds41GpuKvSlab` shared snapshot ownership (`use_count() == 1`), added `Ds41Fitq2Engine` `cudaSetDevice(cfg.device)`, wired DS4.1 `--vision` serving (`prepare_multimodal_prompt`, `chunk_start_pos`, `vision_key`), and completed `Ds41Backend::prefix_compat_hash()`.
+  - Fixed Dense `PagedKvManager` SWA max-window trim & suffix radix reuse, `truncate_slot_kv()` sync, `prepare_write_range()` GPU D2D COW, conservative `paged_glob`/`paged_swa` admission stats, 64-aligned TP vocab shards, Hopper `sm_90a` bounded per-device/stream Split-KV pool & graph key, `DFlashDrafter::propose_chained_continuation()`, slot-indexed prefill taps (`HybridDenseEngine::raw_backend()`), `DFlash2` single-slot rewind, and `Scheduler::deliver()` `think_cap`/early-stop KV guards.
+- **Offload, Quantization Dispatch (`0..127`), Turing `sm_75` & WDDM Memory Hardening**:
+  - Replaced 64-bit type masks and `[64]` telemetry arrays with 128-bit `GgmlTypeBitset` (`0..127`) and `CpuLaneStats::kMaxTypes = 128`, added Volta VTQ to `launch_gu_to_hbuf`, demoted `s3_q2_live_r7` and `moe_cpu_act` to `OptIn`, fixed `dmtp_diet` auto-residency hint & circular `eff_pool` RAM guard, extreme-RAM `mmap` guard, Gemma 4 / Mistral 5 WDDM VRAM caps & `--ctx auto`, `CardMatch::matches()`, `CX_ARCH_HAS_SM80_PLUS`, and clamped Turing `sm_75` `persistent_min_ctas_per_sm()` (`<= 4` CTAs/SM = `1024` threads/SM) to eliminate `ptxas` out-of-range `.minnctapersm` errors under `-DVX_WERROR=ON`.
+- **Permanent CI & GPU Anti-Regression Gates (Wave 3)**:
+  - Added `tests/realworld_hardening_fixture.cpp` (`144/144` checks PASS under GCC 13 Host, UBSan `0` UB, V100 CUDA, and Windows MSVC RTX 3060), wired `tests/e2e_realworld/run_ci_mock.sh` (`39/39` PASS) into `.github/workflows/ci.yml` and `tests/test_staged_converters.py` into `CMakeLists.txt`, added `VX_REQUIRE_GPU=1` non-silent skip guards, and added 1-GPU `slot=1` + `truncate_slot_kv(1, 20)` + GPU COW checks to `axd_kcheck.cu`.
+  - Passed Codex CLI (`gpt-6.3-astra`, read-only) merge-gate review in 2 rounds (`# READY TO MERGE`, `P0=0 · P1=0`).
+
+### 한국어
+
+- **서빙 · 프로토콜 · 토크나이저 · CLI 하드닝**:
+  - Dense `TagOutputStreamParser::push_token()` 단일 특수 토큰 `<tool_call>`/`</tool_call>` 보존, `vx::json_escape()` UTF-8 검증 및 `U+FFFD` 치환, `/v1/completions`·`/v1/chat/completions` UTF-8 분할 토큰 ID·`logprobs` 동기화 및 종료 꼬리 전송, 스트림 중반 오류/취소 시 정상 SSE/NDJSON 오류 프레임 전송을 적용했습니다.
+  - 통합 `serve::Tokenizer` 형식별 사전분할(`qwen3`/`llama-bpe`/`deepseek-v3`→3단계 `HyV4`/OpenAI `gpt-2`, 미구현 별칭 fail-closed), 중복 빈 토큰·결손 머지 처리 및 HF `tokenizer.json` gap ID(`<SPECIAL_N>`)를 추가했습니다.
+  - 환경변수 대비 CLI 우선순위(`AXD_EXACT_FP32`, `AXD_NO_RELAX`, `VX_COMMIT_SYNC`), `cmd_run --prefill-chunk`, `cmd_bench_serve` `=false` 불리언, `--parallel split` 별칭, `--track-opt |` 분할, 카탈로그 `/v1/models/swap` `drafter-auto=1`, `DenseBackend` exact FP16 KV 정책 및 `Hy4ServeBackend`/`Qwen4Fitq2ServeBackend` 디바이스 선택(`cudaSetDevice`, `"stages"`, UUID/PCI)·`--slots`·`--draft auto`·`RequestError` 격리를 수정했습니다.
+- **멀티슬롯 · 멀티GPU · 프리픽스 캐시 · Hopper 하드닝**:
+  - `Ds41GpuKvSlab` 공유 소유권(`use_count() == 1`) 분리, `Ds41Fitq2Engine` `cudaSetDevice(cfg.device)`, DS4.1 `--vision` 배선(`prepare_multimodal_prompt`, `chunk_start_pos`, `vision_key`) 및 `Ds41Backend::prefix_compat_hash()`를 보완했습니다.
+  - Dense `PagedKvManager` SWA 최대 윈도우 트림 및 suffix 라딕스 재사용, `truncate_slot_kv()` 동기화, `prepare_write_range()` GPU D2D COW, `paged_glob`/`paged_swa` 보수적 입장 통계, 64-정렬 TP 어휘 샤드, Hopper `sm_90a` 디바이스·스트림별 바운드 Split-KV 풀 및 그래프 키, `DFlashDrafter::propose_chained_continuation()`, 슬롯별 프리필 탭(`HybridDenseEngine::raw_backend()`), `DFlash2` 단일 슬롯 리와인드, `Scheduler::deliver()` 조기 종료/`think_cap` KV 오염 가드를 수정했습니다.
+- **오프로드 · 양자화 디스패치(`0..127`) · Turing `sm_75` · WDDM 메모리 하드닝**:
+  - 128비트 `GgmlTypeBitset`(`0..127`) 및 `CpuLaneStats::kMaxTypes = 128`로 전면 전환하고 Volta VTQ `launch_gu_to_hbuf` 지원, `s3_q2_live_r7`·`moe_cpu_act` `OptIn` 하향, `dmtp_diet` 자동 상주 힌트·순환 `eff_pool` RAM 가드, 극한 RAM 압박 `mmap` 가드, Gemma 4/Mistral 5 WDDM VRAM 상한 및 `--ctx auto`, `CardMatch::matches()`, `CX_ARCH_HAS_SM80_PLUS`, 그리고 Turing `sm_75` `persistent_min_ctas_per_sm()` 상한(`<= 4` CTAs/SM = `1024` 스레드/SM) 클램프로 `-DVX_WERROR=ON` `ptxas` `.minnctapersm` 범위 초과 오류를 수정했습니다.
+- **영구 CI 및 GPU 회귀 차단 게이트 (Wave 3)**:
+  - `tests/realworld_hardening_fixture.cpp`(`144/144` PASS: Linux GCC 13 Host, UBSan `0` UB, V100 CUDA, Windows MSVC RTX 3060), `.github/workflows/ci.yml` E2E Lane A(`39/39` PASS) 및 `CMakeLists.txt` `vx-staged-converters` 편입, `VX_REQUIRE_GPU=1` 무음 스킵 금지 가드, `axd_kcheck.cu` 1-GPU `slot=1` + `truncate_slot_kv(1, 20)` + GPU COW 검증을 추가했습니다.
+  - Codex CLI (`gpt-6.3-astra`, read-only) 머지 게이트 2라운드 통과 (`# READY TO MERGE`, `P0=0 · P1=0`).
+
+### 简体中文
+
+- **服务、线协议、分词器与 CLI 加固**：
+  - 修复 Dense `TagOutputStreamParser::push_token()` 单词元特殊 `<tool_call>`/`</tool_call>` 保留、`vx::json_escape()` UTF-8 校验与 `U+FFFD` 替换、`/v1/completions` 与 `/v1/chat/completions` UTF-8 拆分词元 ID 与 `logprobs` 同步及尾部输出，以及流中途错误/取消时的结构化 SSE/NDJSON 错误帧。
+  - 为统一 `serve::Tokenizer` 增加各格式精确预分词规则（`qwen3`/`llama-bpe`/`deepseek-v3`→三阶段 `HyV4`/OpenAI `gpt-2`，未实现别名 fail-closed）、重复空词元与缺失 merge 容错及 HF `tokenizer.json` 空洞 ID（`<SPECIAL_N>`）。
+  - 修正 CLI 高于环境变量优先级（`AXD_EXACT_FP32`、`AXD_NO_RELAX`、`VX_COMMIT_SYNC`）、`cmd_run --prefill-chunk`、`cmd_bench_serve` `=false` 布尔解析、`--parallel split` 别名、`--track-opt |` 拆分、目录 `/v1/models/swap` `drafter-auto=1`、`DenseBackend` exact FP16 KV 策略及 `Hy4ServeBackend`/`Qwen4Fitq2ServeBackend` 设备选择（`cudaSetDevice`、`"stages"`、UUID/PCI）、`--slots`、`--draft auto` 与 `RequestError` 隔离。
+- **多槽位、多卡、前缀缓存与 Hopper 加固**：
+  - 为 `Ds41GpuKvSlab` 增加共享所有权保护（`use_count() == 1`），在 `Ds41Fitq2Engine` 补充 `cudaSetDevice(cfg.device)`，打通 DS4.1 `--vision` 服务并补全 `Ds41Backend::prefix_compat_hash()`。
+  - 修复 Dense `PagedKvManager` SWA 最大窗口裁剪与后缀基数复用、`truncate_slot_kv()` 同步、`prepare_write_range()` GPU D2D COW、`paged_glob`/`paged_swa` 保守准入统计、64 对齐 TP 词表分片、Hopper `sm_90a` 按设备/流有界 Split-KV 缓冲池与图键、`DFlashDrafter::propose_chained_continuation()`、按槽位 prefill tap（`HybridDenseEngine::raw_backend()`）、`DFlash2` 单槽回退及 `Scheduler::deliver()` 早停/`think_cap` KV 污染防护。
+- **卸载、量化分发（`0..127`）、Turing `sm_75` 与 WDDM 内存加固**：
+  - 全面迁移至 128 位 `GgmlTypeBitset`（`0..127`）与 `CpuLaneStats::kMaxTypes = 128`，为 `launch_gu_to_hbuf` 增加 Volta VTQ 支持，将 `s3_q2_live_r7` 与 `moe_cpu_act` 下调为 `OptIn`，修复 `dmtp_diet` 自动常驻提示、循环 `eff_pool` RAM 判定、极端内存压力 `mmap` 保护、Gemma 4/Mistral 5 WDDM 显存上限与 `--ctx auto`、`CardMatch::matches()`、`CX_ARCH_HAS_SM80_PLUS`，并将 Turing `sm_75` `persistent_min_ctas_per_sm()` 限制在 `<= 4` CTAs/SM（`1024` 线程/SM）以消除 `-DVX_WERROR=ON` 下 `ptxas` `.minnctapersm` 越界错误。
+- **永久 CI 与 GPU 防回归门禁（Wave 3）**：
+  - 新增 `tests/realworld_hardening_fixture.cpp`（Linux GCC 13 Host、UBSan `0` UB、V100 CUDA、Windows MSVC RTX 3060 全平台 `144/144` PASS），将 `tests/e2e_realworld/run_ci_mock.sh`（`39/39` PASS）接入 `.github/workflows/ci.yml`、将 `tests/test_staged_converters.py` 注册至 `CMakeLists.txt`，加入 `VX_REQUIRE_GPU=1` 禁止静默跳过保护与 `axd_kcheck.cu` 单卡 `slot=1` + `truncate_slot_kv(1, 20)` + GPU COW 校验。
+  - 通过 Codex CLI（`gpt-6.3-astra`，只读）2 轮合并门禁审查（`# READY TO MERGE`，`P0=0 · P1=0`）。
+
+### 日本語
+
+- **サービング・プロトコル・トークナイザー・CLI 強化**：
+  - Dense `TagOutputStreamParser::push_token()` の単一特殊 `<tool_call>`/`</tool_call>` 保持、`vx::json_escape()` の UTF-8 検証・`U+FFFD` 置換、`/v1/completions`・`/v1/chat/completions` の UTF-8 分割トークン ID・`logprobs` 同期および末尾送出、ストリーム途中エラー/キャンセル時の SSE/NDJSON エラーフレーム送出を修正しました。
+  - 統合 `serve::Tokenizer` の形式別事前分割（`qwen3`/`llama-bpe`/`deepseek-v3`→3 段階 `HyV4`/OpenAI `gpt-2`、未実装別名は fail-closed）、重複空トークン・欠損マージ耐性および HF `tokenizer.json` 欠番 ID（`<SPECIAL_N>`）を追加しました。
+  - 環境変数に対する CLI 優先順位（`AXD_EXACT_FP32`、`AXD_NO_RELAX`、`VX_COMMIT_SYNC`）、`cmd_run --prefill-chunk`、`cmd_bench_serve` の `=false` ブール解析、`--parallel split` 別名、`--track-opt |` 分割、カタログ `/v1/models/swap` の `drafter-auto=1`、`DenseBackend` の exact FP16 KV ポリシー、`Hy4ServeBackend`/`Qwen4Fitq2ServeBackend` のデバイス選択（`cudaSetDevice`・`"stages"`・UUID/PCI）・`--slots`・`--draft auto`・`RequestError` 隔離を修正しました。
+- **マルチスロット・マルチGPU・プレフィックスキャッシュ・Hopper 強化**：
+  - `Ds41GpuKvSlab` 共有所有権保護（`use_count() == 1`）、`Ds41Fitq2Engine` `cudaSetDevice(cfg.device)`、DS4.1 `--vision` 配線および `Ds41Backend::prefix_compat_hash()` を補完しました。
+  - Dense `PagedKvManager` の SWA 最大ウィンドウトリム・サフィックス基数再利用、`truncate_slot_kv()` 同期、`prepare_write_range()` GPU D2D COW、`paged_glob`/`paged_swa` 保守的アドミッション統計、64 整列 TP 語彙シャード、Hopper `sm_90a` デバイス・ストリーム別有界 Split-KV プールとグラフキー、`DFlashDrafter::propose_chained_continuation()`、スロット別プリフィルタップ（`HybridDenseEngine::raw_backend()`）、`DFlash2` 単一スロット巻き戻し、`Scheduler::deliver()` 早期停止/`think_cap` KV 汚染ガードを修正しました。
+- **オフロード・量子化ディスパッチ（`0..127`）・Turing `sm_75`・WDDM メモリ強化**：
+  - 128 ビット `GgmlTypeBitset`（`0..127`）および `CpuLaneStats::kMaxTypes = 128` へ移行し、`launch_gu_to_hbuf` への Volta VTQ 対応、`s3_q2_live_r7`・`moe_cpu_act` の `OptIn` 降格、`dmtp_diet` 自動常駐ヒント・循環 `eff_pool` RAM ガード、極限 RAM 圧迫 `mmap` ガード、Gemma 4/Mistral 5 の WDDM VRAM 上限と `--ctx auto`、`CardMatch::matches()`、`CX_ARCH_HAS_SM80_PLUS` に加え、Turing `sm_75` の `persistent_min_ctas_per_sm()` を `<= 4` CTAs/SM（`1024` スレッド/SM）へクランプして `-DVX_WERROR=ON` 時の `ptxas` `.minnctapersm` 範囲外エラーを修正しました。
+- **恒久 CI・GPU 回帰防止ゲート（Wave 3）**：
+  - `tests/realworld_hardening_fixture.cpp`（Linux GCC 13 Host・UBSan `0` UB・V100 CUDA・Windows MSVC RTX 3060 で `144/144` PASS）、`.github/workflows/ci.yml` への E2E Lane A（`39/39` PASS）統合、`CMakeLists.txt` への `vx-staged-converters` 登録、`VX_REQUIRE_GPU=1` 暗黙スキップ禁止ガード、`axd_kcheck.cu` の 1-GPU `slot=1` + `truncate_slot_kv(1, 20)` + GPU COW 検証を追加しました。
+  - Codex CLI（`gpt-6.3-astra`、read-only）2 ラウンドマージゲート通過（`# READY TO MERGE`、`P0=0 · P1=0`）。
+
+---
+
 ## [1.2.0] - 2026-12-31 — CUDA 12.5+ Green Contexts SM Partitioning, Persistent `ATXQ`/`VXQ` Decode Megakernel, `CpuLane` Generation Cache (`VoltaXceed#77`) & Real-Silicon Fixes (`#37`, `VoltaXceed#78–#82`)
 
 > Full 4-language release notes:

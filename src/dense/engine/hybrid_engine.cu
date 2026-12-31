@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -712,7 +714,7 @@ struct GgufEngineImpl {
   std::vector<uint8_t> slot_mu_frozen;
   bool use_paged_kv = false;
   bool has_swa_layers = false;
-  int min_swa_win = 0;
+  int uniform_swa_win = 0;
   int bt_stride = 0;
   int paged_glob_blocks = 0;
   int paged_swa_blocks = 0;
@@ -971,7 +973,16 @@ struct GgufEngineImpl {
   uint16_t* d_tap_bf16 = nullptr;
   size_t d_tap_alloc_bytes = 0;
   PrefillTapCallback on_prefill_tap_chunk;
+  SlotPrefillTapCallback on_slot_prefill_tap_chunk;
   int prefill_tap_min_pos = 0;
+  std::vector<int> prefill_tap_min_pos_per_slot;
+
+  int slot_prefill_tap_min_pos(int slot_id) const noexcept {
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < prefill_tap_min_pos_per_slot.size()) {
+      return prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)];
+    }
+    return prefill_tap_min_pos;
+  }
 
   std::unique_ptr<kern::cpu::CpuFfnPool> cpu_pool;
 
@@ -1069,6 +1080,7 @@ struct GgufEngineImpl {
     slot_seq_len.assign(static_cast<size_t>(max_slots), 0);
     slot_max_seq.assign(static_cast<size_t>(max_slots), 0);
     slot_tok_history.assign(static_cast<size_t>(max_slots), {});
+    prefill_tap_min_pos_per_slot.assign(static_cast<size_t>(max_slots), 0);
     if (cfg.engram_adapter) {
       if (cfg.engram_adapter->hidden_size != spec.n_embd) {
         vx::fail("HybridDenseEngine: Engram adapter hidden_size {} != model n_embd {}",
@@ -1431,11 +1443,10 @@ struct GgufEngineImpl {
     }
     decode_split_S = spec::parse_decode_split_env();
 
-    int uniform_swa_win = 0;
+    uniform_swa_win = 0;
     for (int l = stage.l_begin; l < stage.l_end; ++l) {
       if (spec.layers[l].is_sliding) {
         uniform_swa_win = std::max(uniform_swa_win, spec.layers[l].sliding_window);
-        min_swa_win = (min_swa_win == 0) ? spec.layers[l].sliding_window : std::min(min_swa_win, spec.layers[l].sliding_window);
       }
     }
     has_swa_layers = (uniform_swa_win > 0);
@@ -2415,6 +2426,9 @@ struct GgufEngineImpl {
           max_batch, std::max({spec.n_embd, max_q_dim, max_ffn_buf}), compute_stream,
           /*alloc_imma4=*/cfg.allow_imma, /*large_splitk=*/true);
     }
+#if defined(CX_ARCH_PACK_HOPPER)
+    vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
     logit_row_cap = kMaxSpecWindow;
     if (max_slots > 1) {
       size_t free_b = 0, total_b = 0;
@@ -2962,6 +2976,9 @@ struct GgufEngineImpl {
     if (compute_stream) {
       kern::gpu::release_volta_splitk_scratch(cfg.device, compute_stream);
       kern::gpu::release_fitq_sp_scratch(compute_stream);
+#if defined(CX_ARCH_PACK_HOPPER)
+      vx::arch::hopper::release_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
     }
     persistent_ws.release();
     cf(d_persistent_ffn_descs);
@@ -3839,6 +3856,87 @@ struct GgufEngineImpl {
     if (has_swa_layers) {
       sync_bt(paged_swa.slot_block_table(slot_id), h_bt_swa_pin, d_block_tables_swa);
       paged_swa.clear_dirty_slot(slot_id);
+    }
+  }
+
+  void exec_paged_cow_copies(const std::vector<std::pair<int32_t, int32_t>>& swa_copies,
+                             const std::vector<std::pair<int32_t, int32_t>>& glob_copies) {
+    if (swa_copies.empty() && glob_copies.empty()) return;
+    AXD_CU_CK(cudaSetDevice(cfg.device));
+    std::vector<int32_t> src_swa, dst_swa, src_glob, dst_glob;
+    src_swa.reserve(swa_copies.size() * kKvBlockSize);
+    dst_swa.reserve(swa_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : swa_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_swa.push_back(src_bid * kKvBlockSize + j);
+        dst_swa.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    src_glob.reserve(glob_copies.size() * kKvBlockSize);
+    dst_glob.reserve(glob_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : glob_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_glob.push_back(src_bid * kKvBlockSize + j);
+        dst_glob.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    const size_t max_rows = std::max(src_swa.size(), src_glob.size());
+    const int max_kv_blocks = (max_kv_dim + 255) / 256;
+    const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
+                    static_cast<unsigned>(stage.l_end - stage.l_begin));
+    for (size_t off = 0; off < max_rows; off += static_cast<size_t>(kMaxBatchTokens)) {
+      const int n_swa = (off < src_swa.size())
+                            ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_swa.size() - off))
+                            : 0;
+      const int n_glob = (off < src_glob.size())
+                             ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_glob.size() - off))
+                             : 0;
+      if (n_swa == 0 && n_glob == 0) break;
+      if (embd_raw_pending && ev_embd_raw_copied) {
+        host_spin_wait_event(ev_embd_raw_copied);
+        embd_raw_pending = false;
+      }
+      if (n_swa > 0) {
+        std::memcpy(h_batch_commit_src_swa_pin, src_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_swa_pin, dst_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_src_swa, h_batch_commit_src_swa_pin,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_dst_swa, h_batch_commit_dst_swa_pin,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      if (n_glob > 0) {
+        std::memcpy(h_batch_commit_src_glob_pin, src_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_glob_pin, dst_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_src_glob, h_batch_commit_src_glob_pin,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_dst_glob, h_batch_commit_dst_glob_pin,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      if (ev_embd_raw_copied) {
+        AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+        embd_raw_pending = true;
+      }
+      if (kv_xq_bits > 0) {
+        k_commit_kv_batch_all_layers<3><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else if (kv_fp4) {
+        k_commit_kv_batch_all_layers<2><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else if (kv_int8) {
+        k_commit_kv_batch_all_layers<1><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else {
+        k_commit_kv_batch_all_layers<0><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      }
     }
   }
 
@@ -5392,8 +5490,10 @@ struct GgufEngineImpl {
               rt.d_ple_post_norm, rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
         }
 
+        const int cur_min_tap_pos =
+            (batch_args != nullptr) ? 0 : slot_prefill_tap_min_pos(active_prefill_slot);
         if (d_tap_bf16 != nullptr && !tap_layer_ids.empty() &&
-            (!is_prefill_chunk || prefill_tap_min_pos <= 0 || (prefix_before + M > prefill_tap_min_pos))) {
+            (!is_prefill_chunk || cur_min_tap_pos <= 0 || (prefix_before + M > cur_min_tap_pos))) {
           const int num_taps = static_cast<int>(tap_layer_ids.size());
           const int tap_tot = M * spec.n_embd;
           for (int ts = 0; ts < num_taps; ++ts) {
@@ -5452,7 +5552,8 @@ struct GgufEngineImpl {
         if (batch_args != nullptr && !kv_fp4 && kv_xq_bits == 0) {
           const int ns = kern::gpu::compute_flash_batch_splits(
               M, batch_args->n_seqs, batch_args->max_seq_toks, batch_args->max_prefix_len,
-              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window);
+              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window,
+              h_tree_mask != nullptr);
           split_sig ^= (static_cast<uint64_t>(ns) + 1ULL) *
                        (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
         } else if (batch_args != nullptr && kv_xq_bits > 0) {
@@ -5505,6 +5606,9 @@ struct GgufEngineImpl {
           return;
         } else {
           // Capture on 2nd call for this shape (RAII guard guarantees end-capture on exception unwind):
+#if defined(CX_ARCH_PACK_HOPPER)
+          vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
           cudaError_t launch_err = cudaSuccess;
           cudaGraph_t graph = nullptr;
           {
@@ -5694,7 +5798,8 @@ struct GgufEngineImpl {
       return false;
     }
 
-    const bool want_taps = (on_prefill_tap_chunk && d_tap_bf16 != nullptr && !tap_layer_ids.empty());
+    const bool want_taps = ((on_slot_prefill_tap_chunk || on_prefill_tap_chunk) &&
+                            d_tap_bf16 != nullptr && !tap_layer_ids.empty());
     struct ScopedFlag {
       bool& ref;
       bool prev;
@@ -6298,7 +6403,11 @@ struct GgufEngineImpl {
           AXD_CU_CK(cudaMemcpy(d_tap_bf16, h_tap_interleave.data(),
                                static_cast<size_t>(n_sub) * tap_row_elems * sizeof(uint16_t),
                                cudaMemcpyHostToDevice));
-          on_prefill_tap_chunk(d_tap_bf16, sc_base_pos + sub, n_sub);
+          if (on_slot_prefill_tap_chunk) {
+            on_slot_prefill_tap_chunk(active_prefill_slot, d_tap_bf16, sc_base_pos + sub, n_sub);
+          } else if (on_prefill_tap_chunk) {
+            on_prefill_tap_chunk(d_tap_bf16, sc_base_pos + sub, n_sub);
+          }
         }
       }
 
@@ -6384,6 +6493,9 @@ class GgufEngineBackend final : public EngineBackend {
     }
     impl_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = 0;
+    if (static_cast<size_t>(slot_id) < impl_->prefill_tap_min_pos_per_slot.size()) {
+      impl_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = impl_->prefill_tap_min_pos;
+    }
     reset_slot_mu(slot_id);
     if (impl_->has_engram_adapter) {
       impl_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
@@ -6404,6 +6516,11 @@ class GgufEngineBackend final : public EngineBackend {
       auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
       if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
     }
+    if (impl_->use_paged_kv) {
+      impl_->paged_glob.truncate_slot(slot_id, sl);
+      if (impl_->has_swa_layers) impl_->paged_swa.truncate_slot(slot_id, sl);
+      impl_->upload_slot_block_table(slot_id);
+    }
     if (slot_id == 0) {
       impl_->seq_len = sl;
       impl_->last_tree_m = 0;
@@ -6422,7 +6539,9 @@ class GgufEngineBackend final : public EngineBackend {
       const auto& ls = impl_->spec.layers[l];
       if (!ls.is_sliding) continue;
       const auto& rt = impl_->layers[l];
-      const int overwritten_end = std::max(0, msl - rt.swa_ring_cap);
+      const int overwritten_end = impl_->use_paged_kv
+                                      ? impl_->paged_swa.swa_active_start_pos(slot_id)
+                                      : std::max(0, msl - rt.swa_ring_cap);
       const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
       if (overwritten_end > oldest_needed) return false;
     }
@@ -6440,7 +6559,11 @@ class GgufEngineBackend final : public EngineBackend {
   int kv_xq_bits() const override { return impl_->kv_xq_bits; }
   bool uses_paged_kv() const override { return impl_->use_paged_kv; }
   PagedKvStats paged_kv_stats() const override {
-    return impl_->use_paged_kv ? impl_->paged_glob.stats() : PagedKvStats{};
+    if (!impl_->use_paged_kv) return PagedKvStats{};
+    const PagedKvStats g = impl_->paged_glob.stats();
+    return impl_->has_swa_layers
+               ? combine_conservative_paged_kv_stats(g, impl_->paged_swa.stats())
+               : g;
   }
   int slot_allocated_kv_blocks(int slot_id) const override {
     validate_slot(slot_id);
@@ -6464,14 +6587,29 @@ class GgufEngineBackend final : public EngineBackend {
     int shared = shared_g;
     if (impl_->has_swa_layers) {
       int shared_s = 0;
-      if (!impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, allow_prefix_share)) {
+      if (!impl_->paged_swa.prepare_slot_for_prompt(
+              slot_id, prompt_tokens, shared_s, allow_prefix_share && (shared_g > 0),
+              shared_g, impl_->uniform_swa_win)) {
         impl_->paged_glob.release_slot(slot_id);
         vx::fail("GgufEngineBackend::prepare_slot_prefix: paged SWA KV pool exhausted for slot {}", slot_id);
       }
-      if (shared_g != shared_s) {
-        impl_->paged_glob.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false);
-        impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false);
-        shared = 0;
+      if (shared_s < shared_g) {
+        if (!impl_->paged_glob.prepare_slot_for_prompt(
+                slot_id, prompt_tokens, shared_g, shared_s > 0, shared_s)) {
+          impl_->paged_swa.release_slot(slot_id);
+          vx::fail("GgufEngineBackend::prepare_slot_prefix: paged global KV pool exhausted for slot {}", slot_id);
+        }
+        if (shared_g != shared_s) {
+          if (!impl_->paged_glob.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false) ||
+              !impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false)) {
+            impl_->paged_glob.release_slot(slot_id);
+            impl_->paged_swa.release_slot(slot_id);
+            vx::fail("GgufEngineBackend::prepare_slot_prefix: paged KV pool exhausted on fallback for slot {}", slot_id);
+          }
+          shared = 0;
+        } else {
+          shared = shared_s;
+        }
       } else {
         shared = shared_g;
       }
@@ -6639,12 +6777,14 @@ class GgufEngineBackend final : public EngineBackend {
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       std::vector<int32_t> sl_swa, sl_glob;
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(slot_id, sl + chunk)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(slot_id, sl, chunk, cow_glob)) {
           vx::fail("GgufEngineBackend::prefill_slot: paged global KV pool exhausted");
         }
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(slot_id, sl + chunk)) {
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(slot_id, sl, chunk, cow_swa)) {
           vx::fail("GgufEngineBackend::prefill_slot: paged SWA KV pool exhausted");
         }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         impl_->upload_slot_block_table(slot_id);
         sl_glob.resize(static_cast<size_t>(chunk));
         if (impl_->has_swa_layers) sl_swa.resize(static_cast<size_t>(chunk));
@@ -6703,25 +6843,28 @@ class GgufEngineBackend final : public EngineBackend {
         auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
         hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
       }
-      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(slot_id, sl - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(slot_id, sl - impl_->uniform_swa_win);
       }
       if (slot_id == 0) {
         impl_->seq_len = sl;
         impl_->max_seq_since_reset = impl_->slot_max_seq[0];
       }
-      if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr &&
-          (impl_->prefill_tap_min_pos <= 0 || (chunk_start_pos + chunk > impl_->prefill_tap_min_pos))) {
+      const int min_tap_pos = impl_->slot_prefill_tap_min_pos(slot_id);
+      if ((impl_->on_slot_prefill_tap_chunk || impl_->on_prefill_tap_chunk) && impl_->d_tap_bf16 != nullptr &&
+          (min_tap_pos <= 0 || (chunk_start_pos + chunk > min_tap_pos))) {
         AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
         const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-        const int start_sub = (impl_->prefill_tap_min_pos > chunk_start_pos)
-                                  ? (impl_->prefill_tap_min_pos - chunk_start_pos)
-                                  : 0;
+        const int start_sub = (min_tap_pos > chunk_start_pos) ? (min_tap_pos - chunk_start_pos) : 0;
         const int tap_chunk_cap = std::max(1, std::min(impl_->max_batch, kPrefillChunkSize));
         for (int sub = start_sub; sub < chunk; sub += tap_chunk_cap) {
           const int n_sub = std::min(tap_chunk_cap, chunk - sub);
-          impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                      chunk_start_pos + sub, n_sub);
+          const uint16_t* tap_ptr = impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems;
+          if (impl_->on_slot_prefill_tap_chunk) {
+            impl_->on_slot_prefill_tap_chunk(slot_id, tap_ptr, chunk_start_pos + sub, n_sub);
+          } else {
+            impl_->on_prefill_tap_chunk(tap_ptr, chunk_start_pos + sub, n_sub);
+          }
         }
       }
       if (is_last && impl_->stage.is_last) {
@@ -6866,14 +7009,16 @@ class GgufEngineBackend final : public EngineBackend {
       const int mc = static_cast<int>(sl.tokens.size());
       const int cur_seq = impl_->slot_seq_len[static_cast<size_t>(sid)];
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(sid, cur_seq + mc)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(sid, cur_seq, mc, cow_glob)) {
           vx::fail("GgufEngineBackend::prefill_batch: paged global KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(sid, cur_seq + mc)) {
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(sid, cur_seq, mc, cow_swa)) {
           vx::fail("GgufEngineBackend::prefill_batch: paged SWA KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         impl_->upload_slot_block_table(sid);
       }
       const int base_swa = impl_->use_paged_kv ? sid : (sid * swa_stride);
@@ -7003,8 +7148,8 @@ class GgufEngineBackend final : public EngineBackend {
         auto& hist = impl_->slot_tok_history[static_cast<size_t>(sid)];
         hist.insert(hist.end(), sl.tokens.begin(), sl.tokens.end());
       }
-      if (impl_->use_paged_kv && impl_->has_swa_layers && cur_seq > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(sid, cur_seq - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && cur_seq > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(sid, cur_seq - impl_->uniform_swa_win);
       }
       if (sid == 0) {
         impl_->seq_len = cur_seq;
@@ -7236,8 +7381,14 @@ class GgufEngineBackend final : public EngineBackend {
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     std::vector<int32_t> sl_swa, sl_glob;
     if (impl_->use_paged_kv) {
-      if (!impl_->paged_glob.ensure_capacity(slot_id, sl + chunk)) vx::fail("pipeline_prefill_chunk: paged global pool exhausted");
-      if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(slot_id, sl + chunk)) vx::fail("pipeline_prefill_chunk: paged SWA pool exhausted");
+      std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+      if (!impl_->paged_glob.prepare_write_range(slot_id, sl, chunk, cow_glob)) {
+        vx::fail("pipeline_prefill_chunk: paged global pool exhausted");
+      }
+      if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(slot_id, sl, chunk, cow_swa)) {
+        vx::fail("pipeline_prefill_chunk: paged SWA pool exhausted");
+      }
+      impl_->exec_paged_cow_copies(cow_swa, cow_glob);
       impl_->upload_slot_block_table(slot_id);
       sl_glob.resize(static_cast<size_t>(chunk));
       if (impl_->has_swa_layers) sl_swa.resize(static_cast<size_t>(chunk));
@@ -7604,8 +7755,14 @@ class GgufEngineBackend final : public EngineBackend {
       const bool direct_ar = (mc == 1 && w.parent.empty());
       if (impl_->use_paged_kv) {
         if (direct_ar) {
-          if (!impl_->paged_glob.ensure_capacity(sid, sl + 1)) vx::fail("evaluate_batch: paged global pool exhausted");
-          if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(sid, sl + 1)) vx::fail("evaluate_batch: paged SWA pool exhausted");
+          std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+          if (!impl_->paged_glob.prepare_write_range(sid, sl, 1, cow_glob)) {
+            vx::fail("evaluate_batch: paged global pool exhausted");
+          }
+          if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(sid, sl, 1, cow_swa)) {
+            vx::fail("evaluate_batch: paged SWA pool exhausted");
+          }
+          impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         }
         impl_->upload_slot_block_table(sid);
       }
@@ -7779,8 +7936,14 @@ class GgufEngineBackend final : public EngineBackend {
       const int base_swa = c.slot_id * swa_stride;
       const int base_glob = c.slot_id * glob_stride;
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(c.slot_id, sl + K)) vx::fail("commit_batch_paths: paged global pool exhausted");
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(c.slot_id, sl + K)) vx::fail("commit_batch_paths: paged SWA pool exhausted");
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(c.slot_id, sl, K, cow_glob)) {
+          vx::fail("commit_batch_paths: paged global pool exhausted");
+        }
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(c.slot_id, sl, K, cow_swa)) {
+          vx::fail("commit_batch_paths: paged SWA pool exhausted");
+        }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
       }
       for (int step = 0; step < K; ++step) {
         const int node = c.accepted_nodes[static_cast<size_t>(step)];
@@ -7816,8 +7979,11 @@ class GgufEngineBackend final : public EngineBackend {
       sl += K;
       impl_->slot_max_seq[static_cast<size_t>(c.slot_id)] =
           std::max(impl_->slot_max_seq[static_cast<size_t>(c.slot_id)], sl);
-      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(c.slot_id, sl - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(c.slot_id, sl - impl_->uniform_swa_win);
+      }
+      if (impl_->use_paged_kv) {
+        impl_->upload_slot_block_table(c.slot_id);
       }
       if (c.slot_id == 0) {
         impl_->seq_len = sl;
@@ -7906,7 +8072,10 @@ class GgufEngineBackend final : public EngineBackend {
         (layer_ids.size() == impl_->tap_layer_ids.size()) &&
         std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
     impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+    impl_->on_slot_prefill_tap_chunk = nullptr;
     impl_->prefill_tap_min_pos = std::max(0, min_prefill_tap_pos);
+    impl_->prefill_tap_min_pos_per_slot.assign(
+        static_cast<size_t>(impl_->max_slots), impl_->prefill_tap_min_pos);
     if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
       return;
     }
@@ -7929,6 +8098,19 @@ class GgufEngineBackend final : public EngineBackend {
       AXD_CU_CK(cudaMalloc(&impl_->d_tap_bf16, need_bytes));
       impl_->d_tap_alloc_bytes = need_bytes;
     }
+  }
+
+  void set_slot_prefill_tap_callback(SlotPrefillTapCallback on_slot_prefill_chunk) override {
+    impl_->on_slot_prefill_tap_chunk = std::move(on_slot_prefill_chunk);
+    if (impl_->on_slot_prefill_tap_chunk) impl_->on_prefill_tap_chunk = nullptr;
+  }
+
+  void set_slot_prefill_tap_min_pos(int slot_id, int min_prefill_tap_pos) override {
+    validate_slot(slot_id);
+    if (static_cast<size_t>(slot_id) >= impl_->prefill_tap_min_pos_per_slot.size()) {
+      impl_->prefill_tap_min_pos_per_slot.resize(static_cast<size_t>(impl_->max_slots), impl_->prefill_tap_min_pos);
+    }
+    impl_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = std::max(0, min_prefill_tap_pos);
   }
 
   const uint16_t* tap_buffer_bf16() const override { return impl_->d_tap_bf16; }
@@ -7967,6 +8149,38 @@ class GgufEngineBackend final : public EngineBackend {
  private:
   std::unique_ptr<GgufEngineImpl> impl_;
 };
+
+void configure_engine_slot_target_taps(HybridDenseEngine& engine,
+                                       std::span<const int32_t> layer_ids,
+                                       SlotPrefillTapCallback on_slot_prefill_chunk,
+                                       int default_min_prefill_tap_pos) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->configure_slot_target_taps(layer_ids, std::move(on_slot_prefill_chunk), default_min_prefill_tap_pos);
+    return;
+  }
+  PrefillTapCallback fallback;
+  if (on_slot_prefill_chunk) {
+    fallback = [cb = std::move(on_slot_prefill_chunk)](const uint16_t* d_taps, int start_pos, int n_tok) {
+      cb(0, d_taps, start_pos, n_tok);
+    };
+  }
+  engine.configure_target_taps(layer_ids, std::move(fallback), default_min_prefill_tap_pos);
+}
+
+void set_engine_slot_prefill_tap_callback(HybridDenseEngine& engine,
+                                          SlotPrefillTapCallback on_slot_prefill_chunk) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->set_slot_prefill_tap_callback(std::move(on_slot_prefill_chunk));
+  }
+}
+
+void set_engine_slot_prefill_tap_min_pos(HybridDenseEngine& engine,
+                                         int slot_id,
+                                         int min_prefill_tap_pos) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->set_slot_prefill_tap_min_pos(slot_id, min_prefill_tap_pos);
+  }
+}
 
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,

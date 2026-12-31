@@ -850,10 +850,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     const int nv_beg_probe = pp_hybrid ? 1 : 0;
     for (int r = 0; r < W; ++r) {
       size_t vf = 0, vt = 0;
-      if (cudaSetDevice(dev_order[static_cast<size_t>(r)]) == cudaSuccess &&
+      const int dev = dev_order[static_cast<size_t>(r)];
+      if (cudaSetDevice(dev) == cudaSuccess &&
           cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
-        if (ep_aux && r >= n_nv_probe) min_aux_free = std::min<uint64_t>(min_aux_free, static_cast<uint64_t>(vf));
-        else if (r >= nv_beg_probe) min_nv_free = std::min<uint64_t>(min_nv_free, static_cast<uint64_t>(vf));
+        const uint64_t usable_vf =
+            compute_m5_usable_vram_after_wddm(dev, vf, vt, cfg.vram_margin_gb, 0ULL);
+        if (ep_aux && r >= n_nv_probe) min_aux_free = std::min<uint64_t>(min_aux_free, usable_vf);
+        else if (r >= nv_beg_probe) min_nv_free = std::min<uint64_t>(min_nv_free, usable_vf);
       } else {
         (void)cudaGetLastError();
       }

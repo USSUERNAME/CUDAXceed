@@ -550,7 +550,7 @@
     s2_hc_prenormed = false;
     if (s2_hc_q8s_will_run(h)) {
       h6_offer = nullptr;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
       const bool r5_coop = all_vram && E && !E->tp_dense_active &&
                            E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
@@ -1388,7 +1388,7 @@
   }
 
   const gpu::HcW* s2_ss4_combine_target(int l, int R) const {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (!E || l < 0 || E->tp_dense_active || !E->hc_ss4_fuse_on() || R < 1 || R > 16 || D.HC != 4 ||
         (D.H != 2048 && D.H != 2560) || D.n_used > 16 || sc.diag_s1 != 0 ||
         E->cfg.sel.mode == kern::Mode::Exact || E->cfg.sel.require_batch_invariance ||
@@ -1408,7 +1408,7 @@
   }
 
   void s2_combine_or_ss4(int l, int R) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (const gpu::HcW* nh = s2_ss4_combine_target(l, R)) {
       dense::p15::launch_moe_combine_ss4(
           d_hdr, R, D.H, dbuf, wts, sg, ds, inj, D.n_used, hyper, nh->norm, normed, st);
@@ -1425,7 +1425,7 @@
   void shared_gate_up(const gpu::LayerW& w, int R) {
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
     if (R >= 1 && R <= 16 && E && w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
         !w.gate_sh.dense_q8s && !w.up_sh.dense_q8s &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&

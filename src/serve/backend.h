@@ -251,7 +251,7 @@ class Backend {
                                          const std::vector<VisionAttachment>& images,
                                          std::vector<VisionEmbedSpan>& out_spans,
                                          std::string& err,
-                                         int* out_http_status = nullptr) {
+                                         int* out_http_status = nullptr) const {
     (void)prompt;
     (void)out_spans;
     if (images.empty()) return true;

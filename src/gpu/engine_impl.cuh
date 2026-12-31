@@ -1861,6 +1861,34 @@ struct Engine::Impl {
           if (rp.avail > 0 && usable_gb * stage_frac < non_vram_exp_gb) s3_tier_ssd = true;
         }
       }
+      int mmap_env_mode = -1;  // -1 = auto, 0 = off, 1 = force on
+      if (const char* env_mm = std::getenv("VX_MMAP_OFFLOAD"); env_mm && *env_mm) {
+        std::string mv(env_mm);
+        for (char& ch : mv) {
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (mv == "0" || mv == "off" || mv == "false" || mv == "no") mmap_env_mode = 0;
+        else if (mv == "1" || mv == "on" || mv == "true" || mv == "yes") mmap_env_mode = 1;
+      }
+      bool mmap_likely_needed = (mmap_env_mode == 1);
+      if (mmap_env_mode < 0 && !s3_tier_ssd && non_vram_exp_gb > 0.5) {
+        const auto rp_mm = platform::ram_probe();
+        const double avail_mm_gb = static_cast<double>(rp_mm.avail) / 1e9;
+        const double usable_mm_gb = std::max(0.0, avail_mm_gb - platform::ram_margin_gb(avail_mm_gb));
+#if defined(_WIN32)
+        const uint64_t phys_ram_total = platform::memory_info().total;
+        const double wddm_pin_cap_gb =
+            phys_ram_total > 0 ? (static_cast<double>((phys_ram_total * 45ULL) / 100ULL) / 1e9) : 0.0;
+        if ((rp_mm.avail > 0 && usable_mm_gb < non_vram_exp_gb + 4.0) ||
+            (wddm_pin_cap_gb > 0.0 && non_vram_exp_gb > wddm_pin_cap_gb)) {
+          mmap_likely_needed = true;
+        }
+#else
+        if (rp_mm.avail > 0 && usable_mm_gb < non_vram_exp_gb + 4.0) {
+          mmap_likely_needed = true;
+        }
+#endif
+      }
       const double fv_est_init = stage_exp_gb > 0.5 ? std::clamp(est_vram_exp_gb / stage_exp_gb, 0.0, 1.0) : 1.0;
       const int lane_mode = kern::lane::lane_layout_mode();
       const bool mode_ok = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
@@ -1868,8 +1896,9 @@ struct Engine::Impl {
         allow_lane_stage = false;
       } else if (lane_mode < 0) {
         // Auto: enable on VRAM-dominant stages (fv >= 0.45, +1.75% on 32 GB VRAM);
-        // keep canonical on 16 GB MissServer/MissDesktop (-0.45%) and S5 Tier (-24.4%).
-        allow_lane_stage = mode_ok && !s3_tier_ssd && fv_est_init >= 0.45;
+        // keep canonical on 16 GB MissServer/MissDesktop (-0.45%), S5 Tier (-24.4%),
+        // and when VX_MMAP_OFFLOAD=1 or auto headroom requires zero-copy mmap slabs.
+        allow_lane_stage = mode_ok && !s3_tier_ssd && !mmap_likely_needed && fv_est_init >= 0.45;
       } else if (lane_mode == 1) {
         allow_lane_stage = mode_ok && !s3_tier_ssd;
       } else {

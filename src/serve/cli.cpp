@@ -2278,9 +2278,16 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt["model-id"] = b.model_id;
         if (!no_drafter_cli && !b.drafter_path.empty()) {
           next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt["drafter-auto"] = "1";
           next_a.opt.erase("no-drafter");
         } else {
           next_a.opt.erase("drafter");
+          next_a.opt.erase("drafter-auto");
+        }
+        if (!no_drafter_cli && !b.dflash_dir.empty()) {
+          next_a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
+        } else {
+          next_a.opt.erase("dflash2-dir");
         }
         apply_discovered_vision_opts(next_a, b, no_vision_cli, /*reset_existing=*/true);
       }
@@ -2290,6 +2297,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt.erase("mmproj-auto");
       }
       next_a.opt.erase("no-external-mmproj");
+      next_a.opt.erase("drafter");
+      next_a.opt.erase("drafter-auto");
+      next_a.opt.erase("dflash2-dir");
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");
@@ -2327,6 +2337,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       const std::string d = j["drafter"].get<std::string>();
       if (d.empty() || d == "none" || d == "off") {
         next_a.opt.erase("drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["no-drafter"] = "1";
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
@@ -2336,6 +2347,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["drafter"] = d;
       }
     }
@@ -2422,6 +2434,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       }
       next_a.opt["ctx"] = std::to_string(cv);
       next_a.opt.erase("max-context");
+      next_a.opt.erase("ctx-auto");
     }
 
     auto next_rt = std::make_unique<ServeRuntime>();

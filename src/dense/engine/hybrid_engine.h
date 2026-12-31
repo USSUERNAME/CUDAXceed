@@ -511,6 +511,9 @@ class HybridDenseEngine {
   bool supports_dflash() const;
   const uint16_t* tap_buffer_bf16_rank(int rank) const;
 
+  // Slot-indexed prefill tap delegation (direct `backend_` forwarding, no global registry):
+  EngineBackend* raw_backend() const noexcept { return backend_.get(); }
+
  private:
   std::unique_ptr<EngineBackend> backend_;
 };

@@ -672,8 +672,12 @@ int main(int argc, char** argv) {
       vx::kern::Selection sel_def;
       sel_def.mode = vx::kern::Mode::Default;
       sel_def.require_batch_invariance = false;
-      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
-            "s3_q2_live_r7 must be Lossy::DefaultOn in Mode::Default (!reproducible)");
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
+            "s3_q2_live_r7 must be Lossy::OptIn (off in plain Mode::Default)");
+      vx::kern::Selection sel_fast;
+      vx::kern::apply_mode_preset(sel_fast, vx::kern::parse_mode_preset("fast"));
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_fast) != nullptr,
+            "s3_q2_live_r7 must be active under --mode fast");
       check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) == nullptr,
             "pf_gemm_hi must be off by default when VX_PF_HI_DEFAULT is unset");
       check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) == nullptr,
@@ -685,13 +689,15 @@ int main(int argc, char** argv) {
       check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) == nullptr,
             "s3_tail_depth must require explicit opt_in");
 
-      sel_def.opt_in = {"pf_hi", "pf_far", "q2-skip-r7", "q2-live-r8", "tail-depth"};
+      sel_def.opt_in = {"pf_hi", "pf_far", "q2-skip-r7", "q2-live-r7", "q2-live-r8", "tail-depth"};
       check(reg.find("pf_gemm_hi", 12 /* Q4_K */, 64, v100, sel_def) != nullptr,
             "pf_gemm_hi selected when opted in");
       check(reg.find("pf_moe_far", vx::kern::kAnyFormat, 64, v100, sel_def) != nullptr,
             "pf_moe_far selected when opted in");
       check(reg.find("s3_q2_skip_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
             "s3_q2_skip_r7 selected when opted in");
+      check(reg.find("s3_q2_live_r7", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
+            "s3_q2_live_r7 selected when opted in");
       check(reg.find("s3_q2_live_r8", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
             "s3_q2_live_r8 selected when opted in");
       check(reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_def) != nullptr,
@@ -951,13 +957,22 @@ int main(int argc, char** argv) {
         sel_ex.mode = vx::kern::Mode::Exact;
         const auto* e_act_def = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_d);
         const auto* e_act_ex = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_ex);
-        vx::kern::Selection sel_dis_act = sel_d;
+        vx::kern::Selection sel_opt_act = sel_d;
+        sel_opt_act.opt_in = {"cpu-act-q8"};
+        const auto* e_act_opt = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_opt_act);
+        vx::kern::Selection sel_fast_act;
+        vx::kern::apply_mode_preset(sel_fast_act, vx::kern::parse_mode_preset("fast"));
+        const auto* e_act_fast = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_fast_act);
+        vx::kern::Selection sel_dis_act;
         sel_dis_act.disable = {"cpu-act-q8"};
+        vx::kern::apply_mode_preset(sel_dis_act, vx::kern::parse_mode_preset("fast"));
         const auto* e_act_dis = reg.find("moe_cpu_act", vx::kern::kAnyFormat, 1, v100, sel_dis_act);
-        check(e_act_def && e_act_def->impl == "cpu-act-q8" &&
+        check(e_act_def && e_act_def->impl == "fp32" &&
               e_act_ex && e_act_ex->impl == "fp32" &&
+              e_act_opt && e_act_opt->impl == "cpu-act-q8" &&
+              e_act_fast && e_act_fast->impl == "cpu-act-q8" &&
               (!e_act_dis || e_act_dis->impl == "fp32"),
-              "moe_cpu_act must default to cpu-act-q8 in Default mode, fp32 in Exact mode, and honor --disable cpu-act-q8");
+              "moe_cpu_act must default to fp32 in plain Default/Exact mode, activate cpu-act-q8 with --mode fast or --opt-in cpu-act-q8, and honor --disable cpu-act-q8");
         check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
               reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr &&
               reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
@@ -6855,8 +6870,18 @@ int main(int argc, char** argv) {
       const auto pol_fitq_only = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
-      check(!pol_fitq_only.e2 && pol_fitq_only.fitq,
-            "PASS 55.5: Default non-reproducible FITQ-only offload must enable FITQ INT8 without enabling E2");
+      check(!pol_fitq_only.e2 && !pol_fitq_only.fitq,
+            "PASS 55.5: FITQ-only offload with auto_reg=false and opt_in=false must keep FITQ INT8 off");
+      const auto pol_fitq_auto = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/true, /*opt_in=*/false);
+      check(!pol_fitq_auto.e2 && pol_fitq_auto.fitq,
+            "PASS 55.5: FITQ-only offload with auto_reg=true must enable FITQ INT8 without enabling E2");
+      const auto pol_fitq_optin = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/false, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/true);
+      check(!pol_fitq_optin.e2 && pol_fitq_optin.fitq,
+            "PASS 55.5: FITQ-only offload with opt_in=true must enable FITQ INT8 without enabling E2");
       const auto pol_fitq_exp = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/true, /*explicit_is_q8=*/true, /*reg_act_q8=*/true,
           /*e2=*/false, /*fitq=*/true, /*fv=*/1.0, /*auto_reg=*/false, /*opt_in=*/false);
@@ -6865,8 +6890,13 @@ int main(int argc, char** argv) {
       const auto pol_mixed = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/false);
-      check(!pol_mixed.e2 && pol_mixed.fitq,
-            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false must NOT bypass E2 INT8 gate");
+      check(!pol_mixed.e2 && !pol_mixed.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with auto_regime=false and opt_in=false must keep both E2 and FITQ INT8 off");
+      const auto pol_mixed_optin = vx::offload::resolve_cpu_act_q8(
+          /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
+          /*e2=*/true, /*fitq=*/true, /*fv=*/0.5, /*auto_reg=*/false, /*opt_in=*/true);
+      check(pol_mixed_optin.e2 && pol_mixed_optin.fitq,
+            "PASS 55.5: mixed FITQ+E2 model with opt_in=true must enable both E2 and FITQ INT8");
       const auto pol_e2_hi = vx::offload::resolve_cpu_act_q8(
           /*has_explicit=*/false, /*explicit_is_q8=*/false, /*reg_act_q8=*/true,
           /*e2=*/true, /*fitq=*/false, /*fv=*/0.98, /*auto_reg=*/true, /*opt_in=*/false);
@@ -6876,8 +6906,8 @@ int main(int argc, char** argv) {
       // 55.6: MoeStage::Impl::load() finalizer keeps FITQ-only INT8 alive and preserves E2/FITQ isolation
       {
         vx::offload::CpuLaneConfig cfg_fitq_only;
-        cfg_fitq_only.act_q8 = pol_fitq_only.e2;
-        cfg_fitq_only.act_q8_fitq = pol_fitq_only.fitq;
+        cfg_fitq_only.act_q8 = pol_fitq_optin.e2;
+        cfg_fitq_only.act_q8_fitq = pol_fitq_optin.fitq;
         vx::offload::finalize_cpu_act_q8(cfg_fitq_only, /*e2_q8_built=*/true, /*simd_ok=*/true,
                                          /*any_e2_offload=*/false, /*any_fitq_offload=*/true);
         check(!cfg_fitq_only.act_q8 && cfg_fitq_only.act_q8_fitq,
@@ -9619,10 +9649,19 @@ int main(int argc, char** argv) {
 #if defined(VX_HAVE_CUDA)
     {
       int ndev = 0;
-      if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+      const cudaError_t derr = cudaGetDeviceCount(&ndev);
+      if (derr == cudaSuccess && ndev > 0) {
         vx::gpu::selftest_engine_repairs(0);
         std::puts("PASS 32 GPU engine open_request rollback, 2-phase CoW KV rollback, and MultiEngine recovery verified");
       } else {
+        (void)cudaGetLastError();
+        const char* req_gpu = std::getenv("VX_REQUIRE_GPU");
+        if (req_gpu != nullptr && req_gpu[0] != '\0' && std::atoi(req_gpu) != 0) {
+          std::fprintf(stderr,
+                       "FAIL: PASS 32 GPU engine repair selftest requires a CUDA device (VX_REQUIRE_GPU=1, err=%d, ndev=%d)\n",
+                       static_cast<int>(derr), ndev);
+          return 1;
+        }
         std::puts("PASS 32 GPU engine repair selftest skipped (no CUDA device visible)");
       }
     }

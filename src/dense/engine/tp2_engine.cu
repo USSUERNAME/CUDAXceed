@@ -2247,6 +2247,15 @@ struct GgufTpState {
   std::vector<int32_t> tap_layer_ids;
   PrefillTapCallback on_prefill_tap_chunk;
   MultiSlotPrefillTapCallback on_slot_prefill_tap_chunk;
+  int prefill_tap_min_pos = 0;
+  std::vector<int> prefill_tap_min_pos_per_slot;
+
+  int slot_prefill_tap_min_pos(int slot_id) const noexcept {
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < prefill_tap_min_pos_per_slot.size()) {
+      return prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)];
+    }
+    return prefill_tap_min_pos;
+  }
 
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
@@ -2347,6 +2356,7 @@ struct GgufTpState {
     idle_swa_tokens.assign(static_cast<size_t>(num_slots), {});
     slot_mu_frozen.assign(static_cast<size_t>(num_slots), 0u);
     slot_tok_history.assign(static_cast<size_t>(num_slots), {});
+    prefill_tap_min_pos_per_slot.assign(static_cast<size_t>(num_slots), 0);
     for (const auto& ls : spec.layers) {
       if (ls.is_sliding) { any_sliding_layers = true; break; }
     }
@@ -2757,23 +2767,21 @@ struct GgufTpState {
     exec = std::make_unique<DualRankExecutor>(cfg.devices);
 
     // Parallel initialization & weight upload across all `world` GPUs!
-    const bool head_is_txq = vx::ggml_is_txq(rw.output_head.type);
+    // Align every vocab shard boundary to 64 (divisible by TXQ=16, VXQ/FITQ=8, and 64-bit grammar bitmask words)
+    // so `rs.head_vocab_off % 64 == 0` holds for every rank (eliminating 32-token bitmask shifts on TP=2/4).
+    const int base_align_v = vx::ggml_is_txq(rw.output_head.type) ? 16 : 8;
+    const int align_v = (base_align_v <= 64 && (64 % base_align_v) == 0) ? 64 : (base_align_v * 64);
     auto vocab_shard = [&](int r, int& out_off, int& out_rows) {
-      const int align_v = head_is_txq ? 16 : 8;
-      if (spec.n_vocab < align_v * world) {
-        const int o0 = (r * spec.n_vocab) / world;
-        const int o1 = ((r + 1) * spec.n_vocab) / world;
-        out_off = o0;
-        out_rows = o1 - o0;
-      } else {
-        auto bound = [&](int k) {
-          if (k == 0) return 0;
-          if (k == world) return spec.n_vocab;
-          return std::min(spec.n_vocab, (((k * spec.n_vocab) / world) + (align_v - 1)) & ~(align_v - 1));
-        };
-        out_off = bound(r);
-        out_rows = std::max(0, bound(r + 1) - out_off);
-      }
+      auto bound = [&](int k) {
+        if (k <= 0) return 0;
+        if (k >= world) return spec.n_vocab;
+        const int64_t raw = (static_cast<int64_t>(k) * static_cast<int64_t>(spec.n_vocab)) / world;
+        const int aligned = static_cast<int>(((raw + (align_v - 1)) / align_v) * align_v);
+        return std::min(spec.n_vocab, aligned);
+      };
+      out_off = bound(r);
+      out_rows = std::max(0, bound(r + 1) - out_off);
+      if (out_rows == 0) out_off = 0;
     };
 
     const int n_peers = world - 1;
@@ -3388,6 +3396,9 @@ struct GgufTpState {
         AXD_TP2_CK(cudaMallocHost(&rs.h_embd_raw_pin, raw_stage_b));
         AXD_TP2_CK(cudaMalloc(&rs.d_embd_raw_stage, raw_stage_b + 64));
       }
+#if defined(CX_ARCH_PACK_HOPPER)
+      vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(rs.dev, rs.compute_stream);
+#endif
     });
 
     common_sm_count = rk[0].sm_count;
@@ -3514,7 +3525,12 @@ struct GgufTpState {
         for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
           if (rs.comm_streams[p]) (void)cudaStreamDestroy(rs.comm_streams[p]);
         }
-        if (rs.compute_stream) (void)cudaStreamDestroy(rs.compute_stream);
+        if (rs.compute_stream) {
+#if defined(CX_ARCH_PACK_HOPPER)
+          vx::arch::hopper::release_hopper_fa3_splitkv_scratch(rs.dev, rs.compute_stream);
+#endif
+          (void)cudaStreamDestroy(rs.compute_stream);
+        }
       });
       exec.reset();
     }
@@ -5407,6 +5423,9 @@ struct GgufTpState {
           exec->host_barrier(r);
         }
       } else if (action == GraphAction::CaptureAndLaunch) {
+#if defined(CX_ARCH_PACK_HOPPER)
+        vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(rs.dev, rs.compute_stream);
+#endif
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
         {
@@ -5741,6 +5760,9 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = 0;
     st_->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
     st_->slot_had_mm[static_cast<size_t>(slot_id)] = 0u;
+    if (static_cast<size_t>(slot_id) < st_->prefill_tap_min_pos_per_slot.size()) {
+      st_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = st_->prefill_tap_min_pos;
+    }
     st_->invalidate_idle_swa(slot_id);
     reset_slot_mu(slot_id);
     if (st_->has_engram_adapter || st_->any_sliding_layers) {
@@ -6046,12 +6068,15 @@ class GgufTpEngineBackend final : public EngineBackend {
 
   void configure_target_taps(std::span<const int32_t> layer_ids,
                              PrefillTapCallback on_prefill_chunk,
-                             int /*min_prefill_tap_pos*/ = 0) override {
+                             int min_prefill_tap_pos = 0) override {
     const bool same_layers =
         (layer_ids.size() == st_->tap_layer_ids.size()) &&
         std::equal(layer_ids.begin(), layer_ids.end(), st_->tap_layer_ids.begin());
     st_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
     st_->on_slot_prefill_tap_chunk = nullptr;
+    st_->prefill_tap_min_pos = std::max(0, min_prefill_tap_pos);
+    st_->prefill_tap_min_pos_per_slot.assign(
+        static_cast<size_t>(st_->num_slots), st_->prefill_tap_min_pos);
     bool all_taps_ready = true;
     for (int r = 0; r < st_->world; ++r) {
       if (st_->rk[r].d_tap_bf16 == nullptr) all_taps_ready = false;
@@ -6079,6 +6104,19 @@ class GgufTpEngineBackend final : public EngineBackend {
         rs.d_tap_alloc_bytes = need_bytes;
       }
     });
+  }
+
+  void set_slot_prefill_tap_callback(SlotPrefillTapCallback on_slot_prefill_chunk) override {
+    st_->on_slot_prefill_tap_chunk = std::move(on_slot_prefill_chunk);
+    if (st_->on_slot_prefill_tap_chunk) st_->on_prefill_tap_chunk = nullptr;
+  }
+
+  void set_slot_prefill_tap_min_pos(int slot_id, int min_prefill_tap_pos) override {
+    st_->validate_slot_id(slot_id, "set_slot_prefill_tap_min_pos");
+    if (static_cast<size_t>(slot_id) >= st_->prefill_tap_min_pos_per_slot.size()) {
+      st_->prefill_tap_min_pos_per_slot.resize(static_cast<size_t>(st_->num_slots), st_->prefill_tap_min_pos);
+    }
+    st_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = std::max(0, min_prefill_tap_pos);
   }
 
   const uint16_t* tap_buffer_bf16() const override { return st_->rk[0].d_tap_bf16; }
@@ -6225,9 +6263,11 @@ class GgufTpEngineBackend final : public EngineBackend {
       }
 
       const int chunk_start_pos = cur_seq;
+      const int min_tap_pos = st_->slot_prefill_tap_min_pos(slot_id);
       const bool want_slot_taps =
           (st_->rk[0].d_tap_bf16 != nullptr) &&
-          ((st_->on_slot_prefill_tap_chunk != nullptr) || (st_->on_prefill_tap_chunk != nullptr));
+          ((st_->on_slot_prefill_tap_chunk != nullptr) || (st_->on_prefill_tap_chunk != nullptr)) &&
+          (min_tap_pos <= 0 || (chunk_start_pos + chunk > min_tap_pos));
       GgufTpState::Tp2FetchOut fetch{};
       if (is_last) {
         fetch.sync = true;
@@ -6278,14 +6318,14 @@ class GgufTpEngineBackend final : public EngineBackend {
           st_->check_and_handle_timeout("prefill_chunk");
         }
         const size_t tap_row_elems = st_->tap_layer_ids.size() * static_cast<size_t>(st_->spec.n_embd);
-        for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+        const int start_sub = (min_tap_pos > chunk_start_pos) ? (min_tap_pos - chunk_start_pos) : 0;
+        for (int sub = start_sub; sub < chunk; sub += kPrefillChunkSize) {
           const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
+          const uint16_t* tap_ptr = st_->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems;
           if (st_->on_slot_prefill_tap_chunk) {
-            st_->on_slot_prefill_tap_chunk(slot_id, st_->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                           chunk_start_pos + sub, n_sub);
+            st_->on_slot_prefill_tap_chunk(slot_id, tap_ptr, chunk_start_pos + sub, n_sub);
           } else if (st_->on_prefill_tap_chunk) {
-            st_->on_prefill_tap_chunk(st_->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                      chunk_start_pos + sub, n_sub);
+            st_->on_prefill_tap_chunk(tap_ptr, chunk_start_pos + sub, n_sub);
           }
         }
       }

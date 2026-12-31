@@ -515,7 +515,9 @@ __device__ __forceinline__ float persistent_warp_gemv_tile(
 
 // Architecture-aware register-safe occupancy target (`256` threads = `8` warps/CTA, strict `0 B` stack & spill):
 //   - `sm_70` (Volta, no uniform register file): 4 CTAs/SM (<=64 regs) on f_bits<=2, 3 CTAs/SM (<=80 regs) on f_bits>=3.
-//   - `sm_75..sm_89` (Turing/Ampere/Ada): 5 CTAs/SM (40 warps/SM, <=48 regs) on lean T0.5/T1/T2 (`USE_L1_ACT=true`),
+//   - `sm_75` (Turing, hardware maxThreadsPerMultiProcessor = 1024 = 4 x 256t):
+//       4 CTAs/SM (32 warps/SM, 100% SM thread cap) on lean/wide tiers, 3 CTAs/SM on heavy non-L1 fallback.
+//   - `sm_80..sm_89` (Ampere/Ada): 5 CTAs/SM (40 warps/SM, <=48 regs) on lean T0.5/T1/T2 (`USE_L1_ACT=true`),
 //       4 CTAs/SM (32 warps/SM, <=64 regs) on wide tiers, 3 CTAs/SM on heavy non-L1 fallback.
 //   - `sm_90a+` (Hopper/Blackwell): 5 CTAs/SM on lean DET_DOWN=1, 4 CTAs/SM on T0.5..T4.0 (32 warps/SM = 4,224 warps
 //       across 132 H100 SMs!), 3 CTAs/SM on non-det split-trellis tiers (`f_bits >= 1`).
@@ -523,6 +525,8 @@ template <int TIER_IDX, bool USE_L1_ACT, bool DET_DOWN>
 __host__ __device__ constexpr int persistent_min_ctas_per_sm() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 750)
   return (xq::trellis_tier_spec(TIER_IDX).f_bits >= 3) ? 3 : 4;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+  return (!USE_L1_ACT && !DET_DOWN && xq::trellis_tier_spec(TIER_IDX).f_bits >= 3) ? 3 : 4;
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   return (USE_L1_ACT && DET_DOWN && xq::trellis_tier_spec(TIER_IDX).f_bits == 0 &&
           xq::trellis_tier_spec(TIER_IDX).kS_c != 6)
