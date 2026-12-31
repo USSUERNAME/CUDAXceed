@@ -5255,7 +5255,8 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--prompt-file") prompt_file = std::string(next());
     else if (a == "--concurrency") concurrencies = parse_int_csv(next());
     else if (a == "--max-slots" || a == "--slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
-    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
+    else if (bool uv = false; parse_dense_bool_arg(a, "--unlock-concurrency", uv) ||
+             parse_dense_bool_arg(a, "--max-slots-unlock", uv)) unlock_concurrency = uv;
     else if (bool pv = false; parse_dense_bool_arg(a, "--paged-kv", pv)) { force_paged_kv = pv; disable_paged_kv = !pv; }
     else if (a == "--no-paged-kv") { force_paged_kv = false; disable_paged_kv = true; }
     else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
@@ -5274,17 +5275,20 @@ int cmd_bench_serve(int argc, char** argv) {
       spec_m = (sv == "auto") ? 0 : std::clamp(std::stoi(std::string(sv)), 1, 32);
     }
     else if (a == "--temp" || a == "--temperature") temperature = std::stof(std::string(next()));
-    else if (a == "--no-relax") {}  // ContinuousBatchScheduler is always 100% strict lossless
-    else if (a == "--no-vision") {}  // Text-only serve bench never loads vision mmproj
-    else if (a == "--verify-parity") verify_parity = true;
-    else if (a == "--chat") use_chat = true;
-    else if (a == "--no-chat") use_chat = false;
+    else if (bool nrv = false; parse_dense_bool_arg(a, "--no-relax", nrv)) { (void)nrv; }  // ContinuousBatchScheduler is always 100% strict lossless
+    else if (bool nvv = false; parse_dense_bool_arg(a, "--no-vision", nvv)) { (void)nvv; }  // Text-only serve bench never loads vision mmproj
+    else if (bool vpv = false; parse_dense_bool_arg(a, "--verify-parity", vpv)) verify_parity = vpv;
+    else if (bool cv = false; parse_dense_bool_arg(a, "--chat", cv)) use_chat = cv;
+    else if (bool ncv = false; parse_dense_bool_arg(a, "--no-chat", ncv)) use_chat = !ncv;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
     else if (a == "--device") { device = std::stoi(std::string(next())); devices_list.clear(); }
     else if (a == "--devices" || a == "--stages") devices_list = parse_int_csv(next());
     else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
-    else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (bool ppv = false; parse_dense_bool_arg(a, "--pp", ppv)) {
+      if (ppv) parallel_pref = axd::plan::ParallelPref::Pipeline;
+      else if (parallel_pref == axd::plan::ParallelPref::Pipeline) parallel_pref = axd::plan::ParallelPref::Auto;
+    }
     else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());

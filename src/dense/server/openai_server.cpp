@@ -4284,221 +4284,8 @@ void extract_message_content(const JsonValue* content_val,
   }
 }
 
-// Exact emitted token ID tracker for `vx_return_token_ids` supporting multi-byte UTF-8 pieces,
-// stop-sequence holdback/trimming, reasoning/tool-call channels, and streaming `delta_token_ids`.
-struct TokenIdTracker {
-  struct TokOff {
-    int32_t id = 0;
-    size_t byte_off = 0;
-    bool direct = false;
-  };
-  bool enabled = false;
-  bool has_stops = false;
-  bool stopped = false;
-  size_t fed_bytes = 0;
-  size_t emitted_bytes = 0;
-  std::deque<TokOff> pending_offsets;
-  std::vector<int32_t> pending_utf8;
-  std::vector<int32_t> acc_ids;
-
-  TokenIdTracker(bool en, bool stops_active) : enabled(en), has_stops(stops_active) {}
-
-  void note_direct_token(int32_t tid) {
-    if (!enabled || stopped) return;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, emitted_bytes, true});
-    }
-    pending_utf8.clear();
-    pending_offsets.push_back(TokOff{tid, emitted_bytes, true});
-  }
-
-  void note_pending_piece_token(int32_t tid) {
-    if (!enabled || stopped) return;
-    pending_utf8.push_back(tid);
-  }
-
-  void note_fed_text_token(int32_t tid, size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, off, false});
-    }
-    pending_utf8.clear();
-    pending_offsets.push_back(TokOff{tid, off, false});
-    fed_bytes += piece_bytes;
-  }
-
-  void note_flushed_utf8_fed(size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, off, false});
-    }
-    pending_utf8.clear();
-    fed_bytes += piece_bytes;
-  }
-
-  void advance_emitted(size_t n_bytes) {
-    if (!enabled) return;
-    emitted_bytes += n_bytes;
-  }
-
-  void mark_stopped() {
-    if (!enabled) return;
-    stopped = true;
-    while (!pending_offsets.empty() && !pending_offsets.back().direct &&
-           pending_offsets.back().byte_off >= emitted_bytes) {
-      pending_offsets.pop_back();
-    }
-    pending_utf8.clear();
-  }
-
-  std::vector<int32_t> drain_confirmed(bool include_unrouted_tail = false) {
-    std::vector<int32_t> out;
-    if (!enabled) return out;
-    while (!pending_offsets.empty() &&
-           (pending_offsets.front().direct ||
-            pending_offsets.front().byte_off < emitted_bytes ||
-            (!has_stops && !stopped) ||
-            (include_unrouted_tail && !stopped))) {
-      const int32_t tid = pending_offsets.front().id;
-      pending_offsets.pop_front();
-      acc_ids.push_back(tid);
-      out.push_back(tid);
-    }
-    if (include_unrouted_tail && !stopped && !pending_utf8.empty()) {
-      for (int32_t pid : pending_utf8) {
-        acc_ids.push_back(pid);
-        out.push_back(pid);
-      }
-      pending_utf8.clear();
-    }
-    return out;
-  }
-};
-
-struct TrackedLogprob {
-  spec::TokenLogprobInfo info;
-  int text_offset = 0;
-};
-
-// Synchronizes per-token logprobs with `StopSequenceFilter` holdback & trimming so:
-//   - Non-streaming responses omit logprobs belonging to stripped stop-sequence tokens.
-//   - Streaming responses emit all held-token logprobs when a multi-token non-matching chunk releases.
-struct LogprobTracker {
-  struct PendingItem {
-    spec::TokenLogprobInfo info;
-    size_t byte_off = 0;
-  };
-  bool enabled = false;
-  bool has_stops = false;
-  bool stopped = false;
-  size_t fed_bytes = 0;
-  size_t emitted_bytes = 0;
-  std::deque<PendingItem> pending_content;
-  std::deque<TrackedLogprob> direct_ready;
-  std::vector<spec::TokenLogprobInfo> pending_utf8;
-  std::vector<TrackedLogprob> acc;
-
-  LogprobTracker(bool en, bool stops_active) : enabled(en), has_stops(stops_active) {}
-
-  void note_direct(const spec::TokenLogprobInfo* lp) {
-    if (!enabled || stopped) return;
-    for (auto& plp : pending_utf8) {
-      direct_ready.push_back(TrackedLogprob{std::move(plp), static_cast<int>(emitted_bytes)});
-    }
-    pending_utf8.clear();
-    if (lp) direct_ready.push_back(TrackedLogprob{*lp, static_cast<int>(emitted_bytes)});
-  }
-
-  void note_pending_piece(const spec::TokenLogprobInfo* lp) {
-    if (!enabled || stopped || !lp) return;
-    pending_utf8.push_back(*lp);
-  }
-
-  void note_fed_text(const spec::TokenLogprobInfo* lp, size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (auto& plp : pending_utf8) {
-      pending_content.push_back(PendingItem{std::move(plp), off});
-    }
-    pending_utf8.clear();
-    if (lp) pending_content.push_back(PendingItem{*lp, off});
-    fed_bytes += piece_bytes;
-  }
-
-  void note_flushed_utf8_fed(size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (auto& plp : pending_utf8) {
-      pending_content.push_back(PendingItem{std::move(plp), off});
-    }
-    pending_utf8.clear();
-    fed_bytes += piece_bytes;
-  }
-
-  void advance_emitted(size_t n_bytes) {
-    if (!enabled) return;
-    emitted_bytes += n_bytes;
-  }
-
-  void mark_stopped() {
-    if (!enabled) return;
-    stopped = true;
-    while (!pending_content.empty() && pending_content.back().byte_off >= emitted_bytes) {
-      pending_content.pop_back();
-    }
-    pending_utf8.clear();
-  }
-
-  std::vector<TrackedLogprob> drain_direct() {
-    std::vector<TrackedLogprob> out;
-    if (!enabled) return out;
-    while (!direct_ready.empty()) {
-      out.push_back(direct_ready.front());
-      acc.push_back(std::move(direct_ready.front()));
-      direct_ready.pop_front();
-    }
-    return out;
-  }
-
-  std::vector<TrackedLogprob> drain_confirmed_content() {
-    std::vector<TrackedLogprob> out;
-    if (!enabled) return out;
-    while (!pending_content.empty() &&
-           (pending_content.front().byte_off < emitted_bytes || (!has_stops && !stopped))) {
-      TrackedLogprob item{std::move(pending_content.front().info),
-                          static_cast<int>(pending_content.front().byte_off)};
-      pending_content.pop_front();
-      acc.push_back(item);
-      out.push_back(std::move(item));
-    }
-    return out;
-  }
-
-  std::vector<TrackedLogprob> drain_unrouted_tail() {
-    std::vector<TrackedLogprob> out;
-    if (!enabled) return out;
-    auto d = drain_direct();
-    out.insert(out.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
-    if (!stopped) {
-      while (!pending_content.empty()) {
-        TrackedLogprob item{std::move(pending_content.front().info),
-                            static_cast<int>(pending_content.front().byte_off)};
-        pending_content.pop_front();
-        acc.push_back(item);
-        out.push_back(std::move(item));
-      }
-      for (auto& plp : pending_utf8) {
-        TrackedLogprob item{std::move(plp), static_cast<int>(emitted_bytes)};
-        acc.push_back(item);
-        out.push_back(std::move(item));
-      }
-      pending_utf8.clear();
-    }
-    return out;
-  }
-};
+using TrackedLogprob = TrackedLogprobT<spec::TokenLogprobInfo>;
+using LogprobTracker = LogprobTrackerT<spec::TokenLogprobInfo>;
 
 bool parse_sampling_params(const JsonValue& body,
                            spec::SpecConfig& scfg,
@@ -8034,7 +7821,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   auto send_sse_delta = [&](int choice_idx, std::string_view field_name, std::string_view text,
                             std::span<const TrackedLogprob> delta_lps = {},
                             std::span<const int32_t> delta_tok_ids = {}) -> bool {
-    if (text.empty() && delta_tok_ids.empty()) return true;
+    if (text.empty() && delta_tok_ids.empty() && (!want_logprobs || delta_lps.empty())) return true;
     std::lock_guard<std::mutex> slk(sse_mu);
     if (!ensure_sse_headers_locked()) return false;
     vx::JsonWriter jw;
@@ -8383,6 +8170,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   int total_reasoning_tokens = 0;
   std::vector<std::string_view> finish_reasons(static_cast<size_t>(n_choices), "stop");
   std::vector<std::vector<int32_t>> final_stream_tids(static_cast<size_t>(n_choices));
+  std::vector<std::vector<TrackedLogprob>> final_stream_lps(static_cast<size_t>(n_choices));
   for (int ci = 0; ci < n_choices; ++ci) {
     auto& cs = *choices[static_cast<size_t>(ci)];
     const auto& res = results[static_cast<size_t>(ci)].spec;
@@ -8499,7 +8287,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     }
 
     final_stream_tids[static_cast<size_t>(ci)] = cs.tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
-    (void)cs.lp_tracker.drain_unrouted_tail();
+    final_stream_lps[static_cast<size_t>(ci)] = cs.lp_tracker.drain_unrouted_tail();
 
     const int comp_toks = std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
     total_completion_tokens += comp_toks;
@@ -8582,6 +8370,15 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         jw.begin_object();
         jw.key("index").value(ci);
         jw.key("delta").begin_object().end_object();
+        if (want_logprobs && !final_stream_lps[static_cast<size_t>(ci)].empty()) {
+          jw.key("logprobs").begin_object();
+          jw.key("content").begin_array();
+          for (const auto& lpi : final_stream_lps[static_cast<size_t>(ci)]) {
+            write_chat_token_logprob_item(jw, tok, lpi.info);
+          }
+          jw.end_array();
+          jw.end_object();
+        }
         if (return_token_ids && !final_stream_tids[static_cast<size_t>(ci)].empty()) {
           jw.key("delta_token_ids").begin_array();
           for (int32_t tid : final_stream_tids[static_cast<size_t>(ci)]) jw.value(tid);
@@ -8964,14 +8761,15 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
         }
         return false;
       };
-      breq.on_token = [ctxp, stream, return_token_ids, &send_text_sse](int32_t tok_id, const spec::TokenLogprobInfo* lp) -> bool {
+      breq.on_token = [ctxp, stream, return_token_ids, want_logprobs, &send_text_sse](int32_t tok_id, const spec::TokenLogprobInfo* lp) -> bool {
         const std::string piece = ctxp->dec.push(tok_id, /*skip_special=*/true);
         if (piece.empty()) {
           ctxp->tok_tracker.note_pending_piece_token(tok_id);
           ctxp->lp_tracker.note_pending_piece(lp);
-          if (stream && return_token_ids && !ctxp->tok_tracker.has_stops) {
+          if (stream && !ctxp->tok_tracker.has_stops && (return_token_ids || want_logprobs)) {
             const auto dtids = ctxp->tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
-            if (!dtids.empty() && !send_text_sse(ctxp->index, "", "", {}, dtids)) return false;
+            const auto dlps = ctxp->lp_tracker.drain_unrouted_tail();
+            if ((!dtids.empty() || !dlps.empty()) && !send_text_sse(ctxp->index, "", "", dlps, dtids)) return false;
           }
           return true;
         }
@@ -9049,6 +8847,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   int total_completion_tokens = 0;
   std::vector<std::string_view> finish_reasons(static_cast<size_t>(total_choices), "stop");
   std::vector<std::vector<int32_t>> final_stream_tids(static_cast<size_t>(total_choices));
+  std::vector<std::vector<TrackedLogprob>> final_stream_lps(static_cast<size_t>(total_choices));
   for (int i = 0; i < total_choices; ++i) {
     auto& ctx = *ctxs[static_cast<size_t>(i)];
     const auto& res = results[static_cast<size_t>(i)].spec;
@@ -9082,7 +8881,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
       if (stream && !client_disconnected.load()) (void)send_text_sse(i, held_tail, "", dlps, dtids);
     }
     final_stream_tids[static_cast<size_t>(i)] = ctx.tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
-    (void)ctx.lp_tracker.drain_unrouted_tail();
+    final_stream_lps[static_cast<size_t>(i)] = ctx.lp_tracker.drain_unrouted_tail();
     total_completion_tokens += std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
     finish_reasons[static_cast<size_t>(i)] = (res.hit_stop_token || ctx.stop_filter.hit_stop()) ? "stop" : "length";
   }
@@ -9090,7 +8889,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   if (stream) {
     if (client_disconnected.load()) return false;
     for (int i = 0; i < total_choices; ++i) {
-      if (!send_text_sse(i, "", finish_reasons[static_cast<size_t>(i)], {},
+      if (!send_text_sse(i, "", finish_reasons[static_cast<size_t>(i)],
+                         final_stream_lps[static_cast<size_t>(i)],
                          final_stream_tids[static_cast<size_t>(i)])) {
         return false;
       }

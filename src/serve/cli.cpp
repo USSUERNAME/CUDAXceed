@@ -2278,11 +2278,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         next_a.opt["model-id"] = b.model_id;
         if (!no_drafter_cli && !b.drafter_path.empty()) {
           next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt["drafter-auto"] = "1";
           next_a.opt.erase("no-drafter");
         } else {
           next_a.opt.erase("drafter");
+          next_a.opt.erase("drafter-auto");
         }
-        next_a.opt.erase("drafter-auto");
         if (!no_drafter_cli && !b.dflash_dir.empty()) {
           next_a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
         } else {
@@ -2336,6 +2337,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       const std::string d = j["drafter"].get<std::string>();
       if (d.empty() || d == "none" || d == "off") {
         next_a.opt.erase("drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["no-drafter"] = "1";
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
@@ -2345,6 +2347,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           }
         }
         next_a.opt.erase("no-drafter");
+        next_a.opt.erase("drafter-auto");
         next_a.opt["drafter"] = d;
       }
     }

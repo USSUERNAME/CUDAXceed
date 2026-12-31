@@ -8150,44 +8150,11 @@ class GgufEngineBackend final : public EngineBackend {
   std::unique_ptr<GgufEngineImpl> impl_;
 };
 
-namespace {
-
-struct HybridEngineBackendRegistry {
-  std::mutex mu;
-  std::unordered_map<const HybridDenseEngine*, EngineBackend*> map;
-};
-
-HybridEngineBackendRegistry& hybrid_engine_backend_registry() {
-  static HybridEngineBackendRegistry reg;
-  return reg;
-}
-
-void register_hybrid_engine_backend(const HybridDenseEngine* eng, EngineBackend* backend) {
-  auto& reg = hybrid_engine_backend_registry();
-  std::lock_guard<std::mutex> lk(reg.mu);
-  reg.map[eng] = backend;
-}
-
-void unregister_hybrid_engine_backend(const HybridDenseEngine* eng) {
-  auto& reg = hybrid_engine_backend_registry();
-  std::lock_guard<std::mutex> lk(reg.mu);
-  reg.map.erase(eng);
-}
-
-EngineBackend* lookup_hybrid_engine_backend(const HybridDenseEngine* eng) {
-  auto& reg = hybrid_engine_backend_registry();
-  std::lock_guard<std::mutex> lk(reg.mu);
-  auto it = reg.map.find(eng);
-  return (it != reg.map.end()) ? it->second : nullptr;
-}
-
-}  // namespace
-
 void configure_engine_slot_target_taps(HybridDenseEngine& engine,
                                        std::span<const int32_t> layer_ids,
                                        SlotPrefillTapCallback on_slot_prefill_chunk,
                                        int default_min_prefill_tap_pos) {
-  if (EngineBackend* be = lookup_hybrid_engine_backend(&engine)) {
+  if (EngineBackend* be = engine.raw_backend()) {
     be->configure_slot_target_taps(layer_ids, std::move(on_slot_prefill_chunk), default_min_prefill_tap_pos);
     return;
   }
@@ -8202,7 +8169,7 @@ void configure_engine_slot_target_taps(HybridDenseEngine& engine,
 
 void set_engine_slot_prefill_tap_callback(HybridDenseEngine& engine,
                                           SlotPrefillTapCallback on_slot_prefill_chunk) {
-  if (EngineBackend* be = lookup_hybrid_engine_backend(&engine)) {
+  if (EngineBackend* be = engine.raw_backend()) {
     be->set_slot_prefill_tap_callback(std::move(on_slot_prefill_chunk));
   }
 }
@@ -8210,7 +8177,7 @@ void set_engine_slot_prefill_tap_callback(HybridDenseEngine& engine,
 void set_engine_slot_prefill_tap_min_pos(HybridDenseEngine& engine,
                                          int slot_id,
                                          int min_prefill_tap_pos) {
-  if (EngineBackend* be = lookup_hybrid_engine_backend(&engine)) {
+  if (EngineBackend* be = engine.raw_backend()) {
     be->set_slot_prefill_tap_min_pos(slot_id, min_prefill_tap_pos);
   }
 }
@@ -8227,7 +8194,6 @@ HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
     std::string why_not;
     if (can_use_gguf_tp(weights, split_plan, cfg, &why_not)) {
       backend_ = make_gguf_tp_engine_backend(weights, split_plan, cfg);
-      register_hybrid_engine_backend(this, backend_.get());
       return;
     }
     if (cfg.parallel_pref == plan::ParallelPref::TensorParallel) {
@@ -8255,7 +8221,6 @@ HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
   } else {
     backend_ = std::make_unique<GgufEngineBackend>(weights, split_plan, cfg);
   }
-  register_hybrid_engine_backend(this, backend_.get());
 }
 
 HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
@@ -8266,7 +8231,6 @@ HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
     std::string why_not;
     if (can_use_fitq1_tp2(weights, split_plan, cfg, &why_not)) {
       backend_ = make_fitq1_tp2_engine_backend(weights, split_plan, cfg);
-      register_hybrid_engine_backend(this, backend_.get());
       return;
     }
     if (cfg.parallel_pref == plan::ParallelPref::TensorParallel) {
@@ -8290,18 +8254,14 @@ HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
   } else {
     backend_ = make_fitq1_engine_backend(weights, split_plan, cfg);
   }
-  register_hybrid_engine_backend(this, backend_.get());
 }
 
 HybridDenseEngine::HybridDenseEngine(std::unique_ptr<EngineBackend> backend) {
   if (!backend) vx::fail("HybridDenseEngine: null backend");
   backend_ = std::move(backend);
-  register_hybrid_engine_backend(this, backend_.get());
 }
 
-HybridDenseEngine::~HybridDenseEngine() {
-  unregister_hybrid_engine_backend(this);
-}
+HybridDenseEngine::~HybridDenseEngine() = default;
 
 void HybridDenseEngine::reset_kv() { backend_->reset_kv(); }
 void HybridDenseEngine::truncate_kv(int new_seq_len) { backend_->truncate_kv(new_seq_len); }

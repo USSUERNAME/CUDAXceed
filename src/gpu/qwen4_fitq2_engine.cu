@@ -1244,23 +1244,26 @@ Qwen4Fitq2Engine::Qwen4Fitq2Engine(const gguf::ModelFiles& mf, const model::Mode
 Qwen4Fitq2Engine::~Qwen4Fitq2Engine() = default;
 
 int Qwen4Fitq2Engine::open_slot() {
+  check_cuda(cudaSetDevice(impl_->cfg.device), "qwen4_fitq2.open_slot.cudaSetDevice");
   for (int i = 0; i < static_cast<int>(impl_->slots.size()); ++i) {
     auto& sl = impl_->slots[static_cast<size_t>(i)];
     if (!sl.in_use) {
-      sl.in_use = true;
       sl.pos = 0;
       sl.history.clear();
       sl.ple_conv_hist.clear();
       for (int l = 0; l < impl_->hp.n_layer; ++l) {
         if (impl_->kinds[static_cast<size_t>(l)] == model::LayerKind::GDN) {
-          cudaMemsetAsync(sl.d_conv_state[static_cast<size_t>(l)], 0,
-                          static_cast<size_t>(std::max(1, impl_->conv_k - 1)) * impl_->conv_dim * sizeof(float),
-                          impl_->stream);
-          cudaMemsetAsync(sl.d_gdn_S[static_cast<size_t>(l)], 0,
-                          static_cast<size_t>(impl_->v_heads) * impl_->kd * impl_->vd * sizeof(float),
-                          impl_->stream);
+          check_cuda(cudaMemsetAsync(sl.d_conv_state[static_cast<size_t>(l)], 0,
+                                     static_cast<size_t>(std::max(1, impl_->conv_k - 1)) * impl_->conv_dim * sizeof(float),
+                                     impl_->stream),
+                     "qwen4_fitq2.open_slot.conv_zero");
+          check_cuda(cudaMemsetAsync(sl.d_gdn_S[static_cast<size_t>(l)], 0,
+                                     static_cast<size_t>(impl_->v_heads) * impl_->kd * impl_->vd * sizeof(float),
+                                     impl_->stream),
+                     "qwen4_fitq2.open_slot.gdn_zero");
         }
       }
+      sl.in_use = true;
       return i;
     }
   }
@@ -1286,6 +1289,7 @@ void Qwen4Fitq2Engine::forward_tokens(int slot, const std::vector<int32_t>& toke
   if (slot < 0 || slot >= static_cast<int>(impl_->slots.size()) || !impl_->slots[static_cast<size_t>(slot)].in_use) {
     fail("qwen4_fitq2: invalid slot {}", slot);
   }
+  check_cuda(cudaSetDevice(impl_->cfg.device), "qwen4_fitq2.forward_tokens.cudaSetDevice");
   auto& sl = impl_->slots[static_cast<size_t>(slot)];
   for (size_t i = 0; i < tokens.size(); ++i) {
     const bool is_last = (i + 1 == tokens.size());

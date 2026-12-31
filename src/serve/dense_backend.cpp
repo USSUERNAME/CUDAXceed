@@ -172,8 +172,9 @@ class DenseBackend final : public Backend {
                const Opt& opt,
                std::string& notes) {
     const fs::path mp = platform::utf8_path(model_path);
+    const bool mode_from_cli = has_opt(opt, "mode") && !trim_ws(get_opt(opt, "mode")).empty();
     const std::string mode_str = kern::resolve_mode_string(
-        has_opt(opt, "mode") ? std::optional<std::string>(get_opt(opt, "mode")) : std::nullopt,
+        mode_from_cli ? std::optional<std::string>(get_opt(opt, "mode")) : std::nullopt,
         "default");
     const kern::ModePreset mode_preset = kern::parse_mode_preset(mode_str, "--mode");
     const bool exact_mode = (mode_preset.mode == kern::Mode::Exact);
@@ -193,25 +194,37 @@ class DenseBackend final : public Backend {
     const int primary_dev = !req_devs.empty() ? req_devs.front() : 0;
     axd::plan::HardwareEnvelope hw = axd::plan::envelope_from_probe(pr, primary_dev);
 
-    // Resolve KV mode (default INT8 KV in default/fast mode, FP16 in exact mode; honor --kv then VX_KV_DTYPE):
+    // Resolve KV mode (default INT8 KV in default/fast mode, FP16 in exact mode; honor --kv then VX_KV_DTYPE).
+    // Apply Dense exact policy last (matching `axd_main.cpp`): CLI `--mode exact` keeps FP16 KV even if
+    // `VX_KV_DTYPE` is set in the environment, while conflicting explicit CLI `--kv` fails closed.
     KvMode eff_kv = exact_mode ? KvMode::F16 : KvMode::Int8;
+    const bool kv_from_cli = has_opt(opt, "kv") && !trim_ws(get_opt(opt, "kv")).empty();
     std::string kv_raw;
     const char* kv_src = "--kv";
-    if (has_opt(opt, "kv")) {
+    if (kv_from_cli) {
       kv_raw = trim_ws(get_opt(opt, "kv"));
     } else if (const char* env_kv = std::getenv("VX_KV_DTYPE"); env_kv && *env_kv) {
       kv_raw = trim_ws(env_kv);
       kv_src = "VX_KV_DTYPE";
     }
+    std::optional<KvMode> parsed_kv;
     if (!kv_raw.empty()) {
       const std::string kv_lo = to_lower_ascii(kv_raw);
       if (kv_lo != "auto") {
-        const auto parsed = parse_kv_mode(kv_lo);
-        if (!parsed.has_value()) {
+        parsed_kv = parse_kv_mode(kv_lo);
+        if (!parsed_kv.has_value()) {
           fail("{} '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_src, kv_raw);
         }
-        eff_kv = *parsed;
+        eff_kv = *parsed_kv;
       }
+    }
+    if (exact_mode) {
+      if (parsed_kv.has_value() && *parsed_kv != KvMode::F16) {
+        if (kv_from_cli || !mode_from_cli) {
+          fail("--mode exact requires FP16 KV cache and conflicts with {} '{}'", kv_src, kv_raw);
+        }
+      }
+      eff_kv = KvMode::F16;
     }
     const bool kv_fp4 = (eff_kv == KvMode::Q4 || eff_kv == KvMode::K8V4);
     const bool kv_int8 = !kv_fp4 && (eff_kv == KvMode::Int8 || eff_kv == KvMode::K16V8);

@@ -48,7 +48,7 @@ enum : uint8_t {
   kLetterLower = 6,  // Ll
 };
 
-enum class PreKind : uint8_t { Qwen35, LlamaBpe, Tekken, TekkenNum3, Gemma4Spm, HyV4 };
+enum class PreKind : uint8_t { Qwen35, LlamaBpe, Gpt2, Tekken, TekkenNum3, Gemma4Spm, HyV4 };
 
 constexpr std::string_view kSpmSpace = "\xE2\x96\x81";  // U+2581 '▁'
 
@@ -430,6 +430,64 @@ void split_qwen35(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece, b
   }
 }
 
+// OpenAI GPT-2 original pre-tokenizer over code points cp[0, n):
+//   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+template <class F>
+void split_gpt2(const uint32_t* cp, size_t n, const uint8_t* cls, F&& piece) {
+  auto is_gpt2_other = [](uint8_t k) -> bool { return k != kSpace && !is_letter(k) && k != kNum; };
+  size_t i = 0;
+  while (i < n) {
+    const uint32_t c = cp[i];
+    size_t e = 0;
+    // Alt 1: lowercase ASCII contractions ('s|'t|'re|'ve|'m|'ll|'d)
+    if (c == '\'' && i + 1 < n) {
+      const uint32_t c1 = cp[i + 1];
+      if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+        e = i + 2;
+      } else if (i + 2 < n) {
+        const uint32_t c2 = cp[i + 2];
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) e = i + 3;
+      }
+    }
+    // Alt 2:  ?\p{L}+
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_letter(cls[cp[i + 1]])) j = i + 1;
+      if (is_letter(cls[cp[j]])) {
+        for (++j; j < n && is_letter(cls[cp[j]]);) ++j;
+        e = j;
+      }
+    }
+    // Alt 3:  ?\p{N}+ (unbounded consecutive digits)
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && cls[cp[i + 1]] == kNum) j = i + 1;
+      if (cls[cp[j]] == kNum) {
+        for (++j; j < n && cls[cp[j]] == kNum;) ++j;
+        e = j;
+      }
+    }
+    // Alt 4:  ?[^\s\p{L}\p{N}]+
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < n && is_gpt2_other(cls[cp[i + 1]])) j = i + 1;
+      if (is_gpt2_other(cls[cp[j]])) {
+        for (++j; j < n && is_gpt2_other(cls[cp[j]]);) ++j;
+        e = j;
+      }
+    }
+    // Alt 5/6: \s+(?!\S)|\s+
+    if (!e) {
+      size_t j = i;
+      while (j < n && cls[cp[j]] == kSpace) ++j;
+      if (j - i >= 2 && j < n) e = j - 1;
+      else e = j;
+    }
+    piece(i, e);
+    i = e;
+  }
+}
+
 // The Mistral Tekken v15 pre-tokenizer over code points cp[0, n):
 //   1 [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
 //   2 [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
@@ -661,6 +719,9 @@ void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch&
       break;
     case PreKind::LlamaBpe:
       split_qwen35(s.cp.data(), s.cp.size(), cls, emit, /*num3=*/true);
+      break;
+    case PreKind::Gpt2:
+      split_gpt2(s.cp.data(), s.cp.size(), cls, emit);
       break;
     case PreKind::Tekken:
       split_tekken(s.cp.data(), s.cp.size(), cls, false, emit);
@@ -1067,19 +1128,20 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     m.pre = PreKind::Gemma4Spm;
   } else if (d.model == "gpt2") {
     if (d.pre == "qwen35" || d.pre == "qwen4" || d.pre == "qwen3" || d.pre == "qwen2" ||
-        d.pre == "deepseek-llm" || d.pre == "deepseek-r1-qwen" || d.pre == "deepseek-v3" ||
-        d.pre == "gpt-2" || d.pre == "superbpe" || d.pre == "default" || d.pre.empty()) {
+        d.pre == "deepseek-r1-qwen" || d.pre == "default" || d.pre.empty()) {
       m.pre = PreKind::Qwen35;
-    } else if (d.pre == "llama-bpe" || d.pre == "llama3" || d.pre == "smaug-bpe" || d.pre == "exaone") {
+    } else if (d.pre == "llama-bpe" || d.pre == "llama3" || d.pre == "smaug-bpe") {
       m.pre = PreKind::LlamaBpe;
+    } else if (d.pre == "gpt-2") {
+      m.pre = PreKind::Gpt2;
     } else if (d.pre == "tekken") {
       m.pre = PreKind::Tekken;
     } else if (d.pre == "tekken-num3") {
       m.pre = PreKind::TekkenNum3;
-    } else if (d.pre == "hy_v4" || d.pre == "hy4" || d.pre == "hy_v4_flash") {
+    } else if (d.pre == "hy_v4" || d.pre == "hy4" || d.pre == "hy_v4_flash" || d.pre == "deepseek-v3") {
       m.pre = PreKind::HyV4;
     } else {
-      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen3/qwen2/llama-bpe/llama3/deepseek-llm/deepseek-r1-qwen/deepseek-v3/smaug-bpe/gpt-2/superbpe/exaone/default/tekken/tekken-num3/gemma4/hy_v4 only)", d.pre);
+      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen3/qwen2/deepseek-r1-qwen/llama-bpe/llama3/smaug-bpe/gpt-2/deepseek-v3/default/tekken/tekken-num3/gemma4/hy_v4 only)", d.pre);
     }
   } else {
     fail("tokenizer: model '{}' is not supported (gpt2/llama/gemma4 only)", d.model);

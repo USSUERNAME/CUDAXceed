@@ -34,6 +34,7 @@
 
 #if defined(CX_ENABLE_DENSE_MODELS)
 #include "engine/paged_kv.h"
+#include "plan/dense_planner.h"
 #include "server/openai_server.h"
 #include "tokenizer/tokenizer.h"
 #endif
@@ -278,7 +279,7 @@ void test_unified_serve_tokenizer() {
   const auto byte_toks = make_gpt2_byte_tokens();
   const std::string sample = "hello world 12345 \xEC\x84\x9C\xEC\x9A\xB8!";  // hello world 12345 서울!
 
-  for (const char* pre_name : {"llama-bpe", "qwen3", "deepseek-v3", "exaone"}) {
+  for (const char* pre_name : {"llama-bpe", "qwen3", "deepseek-v3", "gpt-2"}) {
     vx::serve::VocabData v;
     v.model = "gpt2";
     v.pre = pre_name;
@@ -324,6 +325,69 @@ void test_unified_serve_tokenizer() {
       std::fprintf(stderr, "serve::Tokenizer failed for pre='%s': %s\n", pre_name, e.what());
     }
     check(ok_load, "serve::Tokenizer loads gpt2 with pre/duplicate-empty/missing-merges and roundtrips");
+  }
+
+  // Golden pre-tokenizer token-ID verification across qwen3 / llama-bpe / deepseek-v3 / gpt-2:
+  {
+    auto make_num_vocab = [&](const char* pre_name) {
+      vx::serve::VocabData v;
+      v.model = "gpt2";
+      v.pre = pre_name;
+      v.tokens.assign(byte_toks.begin(), byte_toks.end());
+      v.types.assign(v.tokens.size(), vx::serve::kTokNormal);
+      // 256: "12", 257: "123", 258: "1234", 259: "Ġ12" (" 12")
+      v.tokens.push_back("12");
+      v.types.push_back(vx::serve::kTokNormal);
+      v.tokens.push_back("123");
+      v.types.push_back(vx::serve::kTokNormal);
+      v.tokens.push_back("1234");
+      v.types.push_back(vx::serve::kTokNormal);
+      v.tokens.push_back(byte_toks[32] + "12");
+      v.types.push_back(vx::serve::kTokNormal);
+      v.merges = {
+          "1 2",
+          "12 3",
+          "123 4",
+          byte_toks[32] + " 12",
+      };
+      return vx::serve::Tokenizer(std::move(v));
+    };
+
+    const auto tok_qwen3 = make_num_vocab("qwen3");
+    const auto tok_llama = make_num_vocab("llama-bpe");
+    const auto tok_ds3 = make_num_vocab("deepseek-v3");
+    const auto tok_gpt2 = make_num_vocab("gpt-2");
+
+    // Single-digit split in Qwen35/Qwen3 -> "12" MUST stay [49, 50]
+    check((tok_qwen3.encode("12", false) == std::vector<int32_t>{49, 50}),
+          "serve::Tokenizer qwen3 keeps single-digit split for '12' -> [49, 50]");
+    // 1..3 digit chunks in Llama-3 and DeepSeek-V3 -> "12" == [256], "1234" == [257, 52]
+    check((tok_llama.encode("12", false) == std::vector<int32_t>{256}),
+          "serve::Tokenizer llama-bpe merges '12' -> [256]");
+    check((tok_llama.encode("1234", false) == std::vector<int32_t>{257, 52}),
+          "serve::Tokenizer llama-bpe caps digit chunk at 3 ('1234' -> [257, 52])");
+    check((tok_ds3.encode("12", false) == std::vector<int32_t>{256}),
+          "serve::Tokenizer deepseek-v3 merges '12' -> [256]");
+    check((tok_ds3.encode("1234", false) == std::vector<int32_t>{257, 52}),
+          "serve::Tokenizer deepseek-v3 caps digit chunk at 3 ('1234' -> [257, 52])");
+    // Unbounded digit run + optional leading space in OpenAI GPT-2 -> "12" == [256], "1234" == [258], " 12" == [259]
+    check((tok_gpt2.encode("12", false) == std::vector<int32_t>{256}),
+          "serve::Tokenizer gpt-2 merges '12' -> [256]");
+    check((tok_gpt2.encode("1234", false) == std::vector<int32_t>{258}),
+          "serve::Tokenizer gpt-2 keeps unbounded digit run ('1234' -> [258])");
+    check((tok_gpt2.encode(" 12", false) == std::vector<int32_t>{259}),
+          "serve::Tokenizer gpt-2 attaches optional leading space to digits (' 12' -> [259])");
+
+    // Unimplemented pre-tokenizers must fail closed instead of silently mis-tokenizing
+    for (const char* unimpl : {"deepseek-llm", "superbpe", "exaone"}) {
+      bool threw = false;
+      try {
+        (void)make_num_vocab(unimpl);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw, "serve::Tokenizer fails closed on unimplemented pre-tokenizer");
+    }
   }
 
   // Tiny temp HF tokenizer.json with gap IDs (vocab IDs 0..2, added_tokens ID 5)
@@ -851,6 +915,176 @@ void test_card_match_and_cpu_lane_stats() {
   std::puts("[PASS] 8/8 CardMatch::matches() & CpuLaneStats::kMaxTypes == 128 anti-aliasing");
 }
 
+#if defined(CX_ENABLE_DENSE_MODELS)
+// 9) Dense UTF-8 split streaming/non-streaming logprob + token_id parity & --parallel split alias
+void test_dense_utf8_logprob_parity_and_parallel_split() {
+  using axd::plan::ParallelPref;
+  using axd::plan::parse_parallel_pref;
+  check(parse_parallel_pref("split") == ParallelPref::Pipeline,
+        "axd::plan::parse_parallel_pref accepts 'split' alias as Pipeline");
+  check(parse_parallel_pref("pp") == ParallelPref::Pipeline &&
+            parse_parallel_pref("pipeline") == ParallelPref::Pipeline &&
+            parse_parallel_pref("tp") == ParallelPref::TensorParallel &&
+            parse_parallel_pref("auto") == ParallelPref::Auto,
+        "axd::plan::parse_parallel_pref preserves pp/pipeline/tp/auto");
+  bool bad_par_threw = false;
+  try {
+    (void)parse_parallel_pref("bogus_mode");
+  } catch (const std::exception&) {
+    bad_par_threw = true;
+  }
+  check(bad_par_threw, "axd::plan::parse_parallel_pref rejects unknown parallel value");
+
+  // Build byte-level Dense tokenizer (all 256 byte tokens) so Korean '가' = [0xEA, 0xB0, 0x80] splits across 3 tokens.
+  const auto byte_toks = make_gpt2_byte_tokens();
+  axd::tok::VocabConfig vc;
+  vc.model = "gpt2";
+  vc.tokens.assign(byte_toks.begin(), byte_toks.end());
+  vc.types.assign(vc.tokens.size(), axd::tok::kTokNormal);
+  axd::tok::Tokenizer tok(vc);
+
+  struct MockLp {
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+  };
+  using LpTracker = axd::server::LogprobTrackerT<MockLp>;
+  using TrackedLp = axd::server::TrackedLogprobT<MockLp>;
+
+  struct RunOut {
+    std::string text;
+    std::vector<int32_t> tids;
+    std::vector<int32_t> lp_ids;
+    std::vector<int> lp_offs;
+  };
+
+  auto run_completions_pipeline = [&](const std::vector<int32_t>& gen_toks,
+                                      const std::vector<std::string>& stops,
+                                      bool stream,
+                                      bool truncated) -> RunOut {
+    axd::tok::StreamDecoder dec(tok);
+    axd::server::StopSequenceFilter sf(stops);
+    axd::server::TokenIdTracker tok_tr(true, !stops.empty());
+    LpTracker lp_tr(true, !stops.empty());
+    RunOut out;
+    auto record_sse = [&](std::string_view text_delta,
+                          const std::vector<TrackedLp>& dlps,
+                          const std::vector<int32_t>& dtids) {
+      out.text += text_delta;
+      for (int32_t t : dtids) out.tids.push_back(t);
+      for (const auto& lp : dlps) {
+        out.lp_ids.push_back(lp.info.token_id);
+        out.lp_offs.push_back(lp.text_offset);
+      }
+    };
+
+    for (size_t idx = 0; idx < gen_toks.size(); ++idx) {
+      const int32_t tid = gen_toks[idx];
+      const MockLp lp{tid, -0.1f * static_cast<float>(idx + 1)};
+      const std::string piece = dec.push(tid, /*skip_special=*/true);
+      if (piece.empty()) {
+        tok_tr.note_pending_piece_token(tid);
+        lp_tr.note_pending_piece(&lp);
+        if (stream && !tok_tr.has_stops) {
+          const auto dtids = tok_tr.drain_confirmed(/*include_unrouted_tail=*/true);
+          const auto dlps = lp_tr.drain_unrouted_tail();
+          if (!dtids.empty() || !dlps.empty()) record_sse("", dlps, dtids);
+        }
+        continue;
+      }
+      tok_tr.note_fed_text_token(tid, piece.size());
+      lp_tr.note_fed_text(&lp, piece.size());
+      std::string emit_chunk;
+      const bool matched = sf.push(piece, emit_chunk);
+      if (!emit_chunk.empty()) {
+        tok_tr.advance_emitted(emit_chunk.size());
+        lp_tr.advance_emitted(emit_chunk.size());
+        const auto dtids = tok_tr.drain_confirmed(false);
+        const auto dlps = lp_tr.drain_confirmed_content();
+        if (stream) record_sse(emit_chunk, dlps, dtids);
+        else out.text += emit_chunk;
+      }
+      if (matched) {
+        tok_tr.mark_stopped();
+        lp_tr.mark_stopped();
+        break;
+      }
+    }
+    const std::string ctail = dec.flush(truncated);
+    if (!ctail.empty()) {
+      tok_tr.note_flushed_utf8_fed(ctail.size());
+      lp_tr.note_flushed_utf8_fed(ctail.size());
+      std::string emit_tail;
+      const bool matched = sf.push(ctail, emit_tail);
+      if (!emit_tail.empty()) {
+        tok_tr.advance_emitted(emit_tail.size());
+        lp_tr.advance_emitted(emit_tail.size());
+        const auto dtids = tok_tr.drain_confirmed(false);
+        const auto dlps = lp_tr.drain_confirmed_content();
+        if (stream) record_sse(emit_tail, dlps, dtids);
+        else out.text += emit_tail;
+      }
+      if (matched) {
+        tok_tr.mark_stopped();
+        lp_tr.mark_stopped();
+      }
+    }
+    const std::string held_tail = sf.flush();
+    if (!held_tail.empty()) {
+      tok_tr.advance_emitted(held_tail.size());
+      lp_tr.advance_emitted(held_tail.size());
+      const auto dtids = tok_tr.drain_confirmed(false);
+      const auto dlps = lp_tr.drain_confirmed_content();
+      if (stream) record_sse(held_tail, dlps, dtids);
+      else out.text += held_tail;
+    }
+    const auto tail_tids = tok_tr.drain_confirmed(/*include_unrouted_tail=*/true);
+    const auto tail_lps = lp_tr.drain_unrouted_tail();
+    if (stream) {
+      record_sse("", tail_lps, tail_tids);
+    } else {
+      out.tids = tok_tr.acc_ids;
+      for (const auto& lp : lp_tr.acc) {
+        out.lp_ids.push_back(lp.info.token_id);
+        out.lp_offs.push_back(lp.text_offset);
+      }
+    }
+    return out;
+  };
+
+  // Case A: max_tokens=1 stops on first byte (0xEA) of Korean '가', no stops
+  {
+    const auto s = run_completions_pipeline({0xEA}, {}, true, true);
+    const auto ns = run_completions_pipeline({0xEA}, {}, false, true);
+    check(s.tids == std::vector<int32_t>{0xEA} && s.lp_ids == std::vector<int32_t>{0xEA} &&
+              s.lp_offs == std::vector<int>{0} && s.tids == ns.tids &&
+              s.lp_ids == ns.lp_ids && s.lp_offs == ns.lp_offs && s.text == ns.text,
+          "UTF-8 lead-byte truncation (no stops): streaming & non-streaming emit matching token IDs and logprobs");
+  }
+  // Case B: max_tokens=1 stops on first byte (0xEA) of Korean '가', with active stop sequence
+  {
+    const auto s = run_completions_pipeline({0xEA}, {"END"}, true, true);
+    const auto ns = run_completions_pipeline({0xEA}, {"END"}, false, true);
+    check(s.tids == std::vector<int32_t>{0xEA} && s.lp_ids == std::vector<int32_t>{0xEA} &&
+              s.lp_offs == std::vector<int>{0} && s.tids == ns.tids &&
+              s.lp_ids == ns.lp_ids && s.lp_offs == ns.lp_offs && s.text == ns.text,
+          "UTF-8 lead-byte truncation (with stops): final SSE tail preserves logprobs matching non-streaming");
+  }
+  // Case C: full 3-byte UTF-8 '가' + ASCII '!' with and without stops
+  for (bool with_stop : {false, true}) {
+    const std::vector<std::string> stops = with_stop ? std::vector<std::string>{"END"} : std::vector<std::string>{};
+    const std::vector<int32_t> seq = {0xEA, 0xB0, 0x80, '!'};
+    const auto s = run_completions_pipeline(seq, stops, true, false);
+    const auto ns = run_completions_pipeline(seq, stops, false, false);
+    check(s.text == "\xEA\xB0\x80!" && s.text == ns.text &&
+              s.tids == seq && s.tids == ns.tids &&
+              s.lp_ids == seq && s.lp_ids == ns.lp_ids &&
+              s.lp_offs == std::vector<int>{0, 0, 0, 3} && s.lp_offs == ns.lp_offs,
+          "Multi-byte UTF-8 + ASCII: streaming & non-streaming token_ids, logprobs, and text_offsets match 1:1");
+  }
+  std::puts("[PASS] 9/9 Dense UTF-8 streaming logprob parity & --parallel split alias");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -868,6 +1102,9 @@ int main() {
   test_paged_kv_manager_invariants();
 #endif
   test_card_match_and_cpu_lane_stats();
+#if defined(CX_ENABLE_DENSE_MODELS)
+  test_dense_utf8_logprob_parity_and_parallel_split();
+#endif
 
   if (g_fails > 0) {
     std::fprintf(stderr, "vx-realworld-hardening-fixture: %d/%d checks FAILED\n", g_fails, g_checks);
