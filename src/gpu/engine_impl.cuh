@@ -5525,9 +5525,8 @@ struct Engine::Impl {
     }
     bool fused_rp = false;
     if (rp_gum > 0) {
-      const bool is_vtq_gu = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-      const bool use_r128_x = kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)) || is_vtq_gu;
-      const bool use_two_limb_or_vtq = is_vtq_gu ? true : (rp_gum == 2);
+      const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+      const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,

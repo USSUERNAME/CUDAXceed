@@ -2816,11 +2816,9 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (e.cfg.sel.mode != kern::Mode::Default || s.cfg.reproducible) {
       fail("s3: VX_S5_WINDOW_TAIL={} requires Default mode (non-reproducible)", s5_window_tail);
     }
-    if (e.cfg.sel.has_disable("tail-skip-r7", false) ||
-        e.cfg.sel.has_disable("s3_tail_skip", false) ||
-        e.cfg.sel.has_disable("s3", false)) {
-      fail("s3: VX_S5_WINDOW_TAIL={} requires s3_tail_skip (tail-skip-r7) not disabled", s5_window_tail);
-    }
+    const bool wt_disabled = e.cfg.sel.has_disable("tail-skip-r7", false) ||
+                             e.cfg.sel.has_disable("s3_tail_skip", false) ||
+                             e.cfg.sel.has_disable("s3", false);
     if (s5_window_tail >= 2 && s5_window_tail <= 6) {
       if (!e.pick("s3_tail_skip_aggr", kern::kAnyFormat, 1)) {
         fail("s3: VX_S5_WINDOW_TAIL={} (rank < 7) requires Default mode (non-reproducible) and --opt-in tail-skip-aggr", s5_window_tail);
@@ -2829,6 +2827,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       if (!e.pick("s3_tier_window_tail", kern::kAnyFormat, 1)) {
         fail("s3: VX_S5_WINDOW_TAIL={} requires Default mode (non-reproducible) and --opt-in tier-window-tail", s5_window_tail);
       }
+    }
+    if (!wt_disabled && !e.cfg.sel.has_opt_in("tail-skip-r7")) {
+      e.cfg.sel.opt_in.emplace_back("tail-skip-r7");
+    }
+    if (!e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
+      fail("s3: VX_S5_WINDOW_TAIL={} requires s3_tail_skip (tail-skip-r7) not disabled", s5_window_tail);
     }
   }
   if (s5_window_tail >= 1 && tier::wanted_for_s3(e, o, s.cfg)) {
