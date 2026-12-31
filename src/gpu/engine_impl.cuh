@@ -2482,8 +2482,10 @@ struct Engine::Impl {
         cfg.ple_direct_mode = 1;
       }
     }
-    bool want_ple_lock = cfg.ple_lock;
-    if (const char* env_pl = std::getenv("VX_PLE_LOCK"); env_pl && *env_pl) {
+    bool want_ple_lock = false;
+    if (cfg.ple_lock.has_value()) {
+      want_ple_lock = *cfg.ple_lock;
+    } else if (const char* env_pl = std::getenv("VX_PLE_LOCK"); env_pl && *env_pl) {
       std::string lv(env_pl);
       for (char& ch : lv) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
@@ -5420,9 +5422,8 @@ struct Engine::Impl {
                             const uint8_t* shg_w = nullptr, int shg_type = T_F32) {
     const int rp_gum = fused_route_prep_gum(w, l, R, vram_ptr);
     if (rp_gum <= 0) return false;
-    const bool is_vtq_gu = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-    const bool use_r128_x = kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)) || is_vtq_gu;
-    const bool use_two_limb_or_vtq = is_vtq_gu ? true : (rp_gum == 2);
+    const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+    const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,

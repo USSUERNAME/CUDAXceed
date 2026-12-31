@@ -2816,7 +2816,9 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (e.cfg.sel.mode != kern::Mode::Default || s.cfg.reproducible) {
       fail("s3: VX_S5_WINDOW_TAIL={} requires Default mode (non-reproducible)", s5_window_tail);
     }
-    if (!e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
+    if (e.cfg.sel.has_disable("tail-skip-r7", false) ||
+        e.cfg.sel.has_disable("s3_tail_skip", false) ||
+        e.cfg.sel.has_disable("s3", false)) {
       fail("s3: VX_S5_WINDOW_TAIL={} requires s3_tail_skip (tail-skip-r7) not disabled", s5_window_tail);
     }
     if (s5_window_tail >= 2 && s5_window_tail <= 6) {

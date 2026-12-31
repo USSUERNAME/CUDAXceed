@@ -63,14 +63,15 @@ inline bool create_pool_aux_stream(const GpuExpertPool* pool, int dev, bool is_p
                                    cudaStream_t* out_stream) {
   if (!out_stream) return false;
   *out_stream = nullptr;
-  // Keep default behavior 100% unchanged when VX_GREEN_CTX is unset or 0; opt in only on VX_GREEN_CTX=1.
-  if (vx::gpu::env_green_ctx_mode(vx::gpu::GreenCtxMode::Off) == vx::gpu::GreenCtxMode::On) {
+  // Keep default behavior 100% unchanged when VX_GREEN_CTX is unset or 0; opt in on VX_GREEN_CTX=1|auto.
+  const auto gmode = vx::gpu::env_green_ctx_mode(vx::gpu::GreenCtxMode::Off);
+  if (gmode != vx::gpu::GreenCtxMode::Off) {
     auto& reg = PoolGreenCtxRegistry::instance();
     std::lock_guard<std::mutex> lk(reg.mu);
     auto& st = reg.by_pool[pool];
     if (!st.part) {
       st.part = std::make_unique<vx::gpu::GreenCtxPartition>();
-      (void)st.part->init(dev, vx::gpu::GreenCtxMode::On);
+      (void)st.part->init(dev, gmode);
     }
     if (st.part->active()) {
       bool is_green = false;

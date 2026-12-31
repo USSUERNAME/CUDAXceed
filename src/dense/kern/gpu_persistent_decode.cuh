@@ -257,15 +257,17 @@ __device__ __forceinline__ void st_release_gpu_u32(uint32_t* p, uint32_t v) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t atom_release_gpu_add_u32(uint32_t* p, uint32_t v) {
+__device__ __forceinline__ uint32_t atom_acq_rel_gpu_add_u32(uint32_t* p, uint32_t v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   uint32_t old;
-  asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;"
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
                : "=r"(old) : "l"(p), "r"(v) : "memory");
   return old;
 #else
   __threadfence();
-  return atomicAdd(p, v);
+  const uint32_t old = atomicAdd(p, v);
+  __threadfence();
+  return old;
 #endif
 }
 
@@ -276,7 +278,7 @@ __device__ __forceinline__ void persistent_grid_barrier(
   if (grid_ctas > 1u) {
     if (tid == 0) {
       const uint32_t target_gen = my_gen + 1u;
-      const uint32_t arrived = atom_release_gpu_add_u32(&bar->arrive_count, 1u);
+      const uint32_t arrived = atom_acq_rel_gpu_add_u32(&bar->arrive_count, 1u);
       if (arrived == grid_ctas - 1u) {
         st_relaxed_gpu_u32(&bar->arrive_count, 0u);
         if (reset_counter != nullptr) st_relaxed_gpu_u32(reset_counter, 0u);
@@ -747,7 +749,7 @@ k_persistent_decode_ffn_sm80(PersistentKernelArgs args) {
       PersistentAct128* next_xq_h = args.d_xq_h_base + static_cast<size_t>(next_slot) * static_cast<size_t>(nb_H);
       if (grid_ctas > 1u) {
         if (tid == 0) {
-          const uint32_t arrived = atom_release_gpu_add_u32(&args.d_bar->arrive_count, 1u);
+          const uint32_t arrived = atom_acq_rel_gpu_add_u32(&args.d_bar->arrive_count, 1u);
           sm_is_last = (arrived == grid_ctas - 1u) ? 1u : 0u;
         }
         __syncthreads();

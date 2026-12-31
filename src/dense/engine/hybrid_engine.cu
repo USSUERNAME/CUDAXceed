@@ -2724,7 +2724,7 @@ struct GgufEngineImpl {
 
     // Configure optional SM-Level Single-Launch Persistent Megakernel FFN Decode (`VX_PERSISTENT_DECODE`)
     persistent_decode_mode = 2;
-    persistent_decode_det = false;
+    persistent_decode_det = cfg.deterministic || cfg.exact_fp32_fitq;
     if (const char* vm = std::getenv("VX_MODE"); vm && *vm) {
       std::string ms;
       for (const char* p = vm; *p; ++p) {

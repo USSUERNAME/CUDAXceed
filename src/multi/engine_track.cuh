@@ -5620,9 +5620,8 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
   if (sh_ovl && sh_at == 1) fork_sh();
   bool fused_rp = false;
   if (will_fused_rp) {
-    const bool is_vtq_gu = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
-    const bool use_r128_x = kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)) || is_vtq_gu;
-    const bool use_two_limb_or_vtq = is_vtq_gu ? true : (rp_gum == 2);
+    const bool use_r128_x = kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu));
+    const bool use_two_limb_or_vtq = kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum);
     kern::hc3::launch_fused_route_prep_ep4(
         R, e.d_hdr, e.rlog, e.shl, l, e.d_vram_ptr, e.tp_ep_lo, ep_n,
         e.chosen, e.wts, e.sg, e.cell_ptr, e.stats, e.hc3_sc[0], e.mixed, e.D, s,

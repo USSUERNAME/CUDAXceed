@@ -156,9 +156,8 @@ int run_case(bool act_q8, bool exercise_restart_and_dup_gen) {
 
       // Regression for Audit Fix #1: re-dispatching the EXACT same (gen, pub, row_ptrs) immediately
       // after try_dq() clobbered w->xbuf must NOT return stale 3.14159f from w->xbuf.
+      // Keep claim exhausted while rewriting item/desc/fin metadata, then publish claim LAST with release!
       const uint32_t ticket2 = step + 1000u;
-      std::atomic_ref<uint64_t>(*v.claim(a)).store(static_cast<uint64_t>(step) << 32, std::memory_order_release);
-      std::atomic_ref<uint64_t>(*v.fin(a)).store(static_cast<uint64_t>(step) << 32, std::memory_order_release);
       for (int k = 0; k < n_items; ++k) {
         *v.item(a, k) = {0, k % E, ticket2, static_cast<uint16_t>(item_T[k]), 0, step, {}};
         for (int c = 0; c < NC; ++c) {
@@ -166,6 +165,8 @@ int run_case(bool act_q8, bool exercise_restart_and_dup_gen) {
           v.desc(a, k, c)->take = 0;
         }
       }
+      std::atomic_ref<uint64_t>(*v.fin(a)).store(static_cast<uint64_t>(step) << 32, std::memory_order_release);
+      std::atomic_ref<uint64_t>(*v.claim(a)).store(static_cast<uint64_t>(step) << 32, std::memory_order_release);
       while (static_cast<uint32_t>(fn.load(std::memory_order_acquire)) < h->n_units) {}
     }
 

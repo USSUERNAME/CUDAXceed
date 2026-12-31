@@ -1562,12 +1562,12 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     c.cost.prefill_pass_fixed_ms = c.prefill_pass_fixed_ms;
   }
   c.prefill_chunk_min = a.geti("chunk-min", 16);
-  c.prefill_chunk_max = a.geti("chunk-max", 0);
+  c.prefill_chunk_max = a.has("chunk-max") ? a.geti("chunk-max", 0) : a.geti("chunk", 0);
   if (c.prefill_chunk_min < 1) fail("--chunk-min {}: expected >= 1", c.prefill_chunk_min);
   if (c.prefill_chunk_max < 0) fail("--chunk-max {}: expected >= 0", c.prefill_chunk_max);
   if (c.prefill_chunk_max > 0 && c.prefill_chunk_max < c.prefill_chunk_min) {
-    if (a.has("chunk-min") && a.has("chunk-max")) {
-      throw std::runtime_error("--chunk-max must be >= --chunk-min (or 0 for backend default)");
+    if (a.has("chunk-min") && (a.has("chunk-max") || a.has("chunk"))) {
+      throw std::runtime_error("--chunk-max/--chunk must be >= --chunk-min (or 0 for backend default)");
     }
     c.prefill_chunk_min = c.prefill_chunk_max;
   }

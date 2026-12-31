@@ -1068,8 +1068,9 @@
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-            kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
-            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
+            kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu)),
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32,
+            kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum));
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -1352,7 +1353,8 @@
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          kern::hc3::fused_rp_uses_r128_act(static_cast<int>(w.t_gu)), true,
+          kern::hc3::fused_rp_uses_two_limb_or_vtq(static_cast<int>(w.t_gu), rp_gum),
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;

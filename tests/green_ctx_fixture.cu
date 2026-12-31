@@ -228,12 +228,15 @@ int main() {
   CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
   int driver_ver = 0;
   int runtime_ver = 0;
+  int clock_khz = 0;
   CHECK_CUDA(cudaDriverGetVersion(&driver_ver));
   CHECK_CUDA(cudaRuntimeGetVersion(&runtime_ver));
+  (void)cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev);
+  (void)cudaGetLastError();
 
   std::printf("[info] GPU 0: %s | sm_%d%d | %d SMs | clock %.0f MHz | driver %d.%d | runtime %d.%d | green_api=%s\n",
               prop.name, prop.major, prop.minor, prop.multiProcessorCount,
-              static_cast<double>(prop.clockRate) / 1000.0,
+              static_cast<double>(clock_khz) / 1000.0,
               driver_ver / 1000, (driver_ver % 1000) / 10,
               runtime_ver / 1000, (runtime_ver % 1000) / 10,
               vx::gpu::green_ctx_driver_available() ? "available" : "unavailable");
@@ -343,9 +346,9 @@ int main() {
     const int total_sms = prop.multiProcessorCount;
     const int aux_n = 16384;
     const int aux_blocks = (aux_n + 127) / 128;
-    // Target ~12 ms per heavy CTA wave using GPU clockRate (kHz -> cycles/ms = clockRate).
+    // Target ~12 ms per heavy CTA wave using GPU clockRate attribute (kHz -> cycles/ms = clock_khz; CUDA 12/13 safe).
     const unsigned long long heavy_cycles =
-        static_cast<unsigned long long>(std::max(prop.clockRate, 1000000)) * 12ULL;
+        static_cast<unsigned long long>(std::max(clock_khz, 1000000)) * 12ULL;
 
     float* d_sink = nullptr;
     int* d_started = nullptr;
