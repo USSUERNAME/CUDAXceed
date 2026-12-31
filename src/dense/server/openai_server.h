@@ -353,6 +353,12 @@ struct ThinkSpecialIds {
   int32_t think_close = -1;
   int32_t thought_open = -1;
   int32_t thought_close = -1;
+  int32_t tool_call_open = -1;
+  int32_t tool_call_close = -1;
+  int32_t tool_call_pipe_open = -1;   // "<|tool_call|>"
+  int32_t tool_call_pipe_close = -1;  // "<|/tool_call|>"
+  int32_t tool_call_start = -1;       // "<|tool_call_start|>"
+  int32_t tool_call_end = -1;         // "<|tool_call_end|>"
 
   static ThinkSpecialIds resolve(const tok::Tokenizer& tok) {
     ThinkSpecialIds ids;
@@ -360,6 +366,12 @@ struct ThinkSpecialIds {
     ids.think_close = tok.find_token_id("</think>");
     ids.thought_open = tok.find_token_id("<thought>");
     ids.thought_close = tok.find_token_id("</thought>");
+    ids.tool_call_open = tok.find_token_id("<tool_call>");
+    ids.tool_call_close = tok.find_token_id("</tool_call>");
+    ids.tool_call_pipe_open = tok.find_token_id("<|tool_call|>");
+    ids.tool_call_pipe_close = tok.find_token_id("<|/tool_call|>");
+    ids.tool_call_start = tok.find_token_id("<|tool_call_start|>");
+    ids.tool_call_end = tok.find_token_id("<|tool_call_end|>");
     return ids;
   }
 };

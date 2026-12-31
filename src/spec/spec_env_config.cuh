@@ -874,7 +874,10 @@ struct SpecEngine::Impl {
       sc.mtp_resident = D.n_expert;
       return;
     }
-    if (sc.mtp_resident >= 0) return;
+    if (sc.mtp_resident >= 0) {
+      mtp_res_auto = sc.mtp_resident_auto_hint;
+      return;
+    }
     kern::Registry r;
     r.add(mtp_resident_entry());
     const int most = std::min(D.n_expert, Rmtp * D.n_used);  // as load_drafter's check
@@ -3366,10 +3369,12 @@ struct SpecEngine::Impl {
       const uint64_t vram_saved = static_cast<uint64_t>(m_blob) * static_cast<uint64_t>(E - m_K);
       const double avail_gb = static_cast<double>(rp.avail) / 1e9;
       const uint64_t margin = static_cast<uint64_t>(platform::ram_margin_gb(avail_gb) * 1e9);
-      const uint64_t eff_pool = (rp.avail > margin + host + 2000000000ull && ram_pool_planned > rp.avail)
-                                    ? std::min<uint64_t>(ram_pool_planned, rp.avail - margin - host)
-                                    : ram_pool_planned;
-      const uint64_t need = eff_pool + margin + host;
+      // Overflow-safe check for rp.avail < ram_pool_planned + margin + host.
+      // When ram_pool_planned already exceeds rp.avail, host RAM has zero surplus to pin an extra `host` GB
+      // of cudaHostAllocMapped MTP experts, so ram_short MUST evaluate true and disable host-pinning (m_K = 0).
+      const bool ram_short = (rp.avail < ram_pool_planned) ||
+                             (rp.avail - ram_pool_planned < margin) ||
+                             (rp.avail - ram_pool_planned - margin < host);
       // VoltaXceed#80: Before allowing auto LRU to pin m_blob * E (~1.70 GB) of cudaHostAllocMapped host RAM,
       // verify it will neither push usable RAM below S3's VX_MMAP_OFFLOAD=auto threshold (off + 4 GB + host_pin)
       // nor pin ~1.7 GB of host RAM to save ~0.2 GB when all E/E MTP experts fit cleanly in >= 15 GB VRAM.
@@ -3406,8 +3411,8 @@ struct SpecEngine::Impl {
                        std::format("RAM available {:.1f} GB{} {} expert pool {:.1f} + margin {:.1f} + MTP host copy {:.3f} GB", rp.avail / 1e9,
                                    rp.cg_limit ? std::format(" (cgroup limit {:.1f} GB; MemAvailable {:.1f} GB)", rp.cg_limit / 1e9,
                                                              rp.mem_available / 1e9) : std::string(),
-                                   rp.avail >= need ? ">=" : "<", ram_pool_planned / 1e9, margin / 1e9, host / 1e9);
-        if (rp.avail < need) {
+                                   !ram_short ? ">=" : "<", ram_pool_planned / 1e9, margin / 1e9, host / 1e9);
+        if (ram_short) {
           std::printf("spec: mtp-resident %d off: %s\n", m_K, mtp_res_note.c_str());
           mtp_res_note = std::format("mtp-resident {} asked, off ({})", m_K, mtp_res_note);
           m_K = 0;

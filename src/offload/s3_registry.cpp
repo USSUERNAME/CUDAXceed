@@ -112,9 +112,9 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "Fixed SSD-only cold-expert skip (rank >= 7): 16 GB TF KL mean 0.0577 (0.76x 16 GB budget)"});
     reg.add(std::move(e));
   }
-  // Live cold-expert skip r7: with an SSD tier, the window's SSD-only experts whose every computed cell has rank >= 7 are
-  // neither read nor computed (in place of the fixed SSD-only mask). Reads live residency and the window's other
-  // rows: not batch invariant, default mode only.
+  // Live cold-expert skip r7: OptIn (bundled into --mode fast, or explicit --opt-in q2-live-r7).
+  // Kept off in --mode default (VoltaXceed#79) so default 3-tier offloading drops 0 routed experts.
+  // Reads live residency and the window's other rows: not batch invariant, default mode only.
   for (const auto& [op_name, feat_name] : {std::pair{"s3_q2_live_r7", "q2-live-r7"},
                                            std::pair{"s3_q2_live_r8", "q2-live-r8"},
                                            std::pair{"s3_q2_live_diag", "q2-live-diag"}}) {
@@ -131,11 +131,11 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.origin = Origin{"ours (S3 + the S5 gate): the q2_r7 rule on the window's live SSD-only experts", "", "", "MIT (VoltaXceed)", "rule"};
     const bool is_r7 = std::string(op_name) == "s3_q2_live_r7";
     const bool is_r8 = std::string(op_name) == "s3_q2_live_r8";
-    e.lossy = is_r7 ? Lossy::DefaultOn : Lossy::OptIn;
+    e.lossy = Lossy::OptIn;
     e.feature = feat_name;
     if (is_r7) {
       e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0459, 0.0, false,
-                                   "Confirmed tier live cold-expert skip (r >= 7): 28-segment evaluation KL 0.0459 (0.605x budget), tasks 237/244, MC +0.5 pp"});
+                                   "OptIn (--mode fast or --opt-in q2-live-r7): live SSD-only cold-expert skip (r >= 7), 28-segment KL 0.0459; off in --mode default for 0-drop routing"});
     } else if (is_r8) {
       e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0241, 0.0, false,
                                    "Measured opt-in (r >= 8): 28-segment evaluation KL 0.0241 (0.318x budget)"});
@@ -225,8 +225,9 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "28-segment evaluation kl_tail_vram_r7_only: CPUref KL 0.1189 = 2.71x of 32 GB bundle budget (0.04384); fails default-on gate -> OptIn only"});
     reg.add(std::move(e));
   }
-  // CPU lane activation quantization (int8 activation x AVX2 expert gate+up/down).
-  // Measured in 28-segment evaluation standalone: mean TF KL 0.0164 = 0.29x of q2_r7 yardstick (0.0556); bundle-gated on 16 GB / S5 tier / low-BW links.
+  // CPU lane activation quantization (int8 activation x AVX2 expert gate+up/down): OptIn (bundled into --mode fast,
+  // or explicit --opt-in cpu-act-q8). Kept off in --mode default (VoltaXceed#79) so default offloading preserves FP32
+  // CPU-lane activations while --mode fast retains full int8 AVX2 speed.
   {
     Entry e;
     e.op = "moe_cpu_act";
@@ -239,10 +240,10 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.bit_class = 0;
     e.model = Cost{0.05, 0.0, 0.0, false, "measured at run time by the CPU lane (int8 AVX2)"};
     e.origin = Origin{"CPU lane int8 activation quantization (AVX2 path)", "", "", "MIT (VoltaXceed)", "original"};
-    e.lossy = Lossy::DefaultOn;
+    e.lossy = Lossy::OptIn;
     e.feature = "cpu-act-q8";
     e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0164, 0.0, false,
-                                 "28-segment evaluation standalone KL 0.0164 = 0.29x yardstick; bundle-gated for <= 20 GB / S5 tier / H2D <= 4.5 GB/s (32 GB PCIe x16 default off)"});
+                                 "OptIn (--mode fast or --opt-in cpu-act-q8): 28-segment standalone KL 0.0164; off in --mode default to preserve FP32 CPU-lane activations"});
     reg.add(std::move(e));
   }
   {

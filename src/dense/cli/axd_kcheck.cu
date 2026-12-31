@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -680,6 +681,16 @@ int check_q4k_mmq_volta() {
 
 int run_gpu_kcheck(int device) {
   int failures = 0;
+  int n_devices = 0;
+  const cudaError_t cnt_err = cudaGetDeviceCount(&n_devices);
+  if (cnt_err != cudaSuccess || n_devices <= 0 || device < 0 || device >= n_devices) {
+    std::fprintf(stderr, "[FAIL] CUDA device %d unavailable (err=%d, count=%d%s)\n",
+                 device, static_cast<int>(cnt_err), n_devices,
+                 (std::getenv("VX_REQUIRE_GPU") && std::atoi(std::getenv("VX_REQUIRE_GPU")) != 0)
+                     ? ", VX_REQUIRE_GPU=1"
+                     : "");
+    return 1;
+  }
   if (cudaSetDevice(device) != cudaSuccess) {
     std::fprintf(stderr, "[FAIL] cudaSetDevice(%d) failed\n", device);
     return 1;
@@ -5837,39 +5848,150 @@ int run_gpu_kcheck(int device) {
       cfgb.max_slots = 4;
       cfgb.paged_kv_pool_tokens = 256;
       engine::HybridDenseEngine engb(syn, pbatch, cfgb);
-      spec::ContinuousBatchScheduler sched(engb, nullptr, nullptr, /*prefill_chunk=*/32);
+      {
+        spec::ContinuousBatchScheduler sched(engb, nullptr, nullptr, /*prefill_chunk=*/32);
 
-      // Build 2 prompts sharing a 24-token prefix (triggers >= 16-token zero-copy Radix Prefix hit!)
-      std::vector<int32_t> sp_a(28), sp_b(28);
-      for (int i = 0; i < 24; ++i) { sp_a[static_cast<size_t>(i)] = 1 + (i % 50); sp_b[static_cast<size_t>(i)] = sp_a[static_cast<size_t>(i)]; }
-      for (int i = 24; i < 28; ++i) { sp_a[static_cast<size_t>(i)] = 5 + i; sp_b[static_cast<size_t>(i)] = 20 + i; }
+        // Build 2 prompts sharing a 24-token prefix (triggers >= 16-token zero-copy Radix Prefix hit!)
+        std::vector<int32_t> sp_a(28), sp_b(28);
+        for (int i = 0; i < 24; ++i) { sp_a[static_cast<size_t>(i)] = 1 + (i % 50); sp_b[static_cast<size_t>(i)] = sp_a[static_cast<size_t>(i)]; }
+        for (int i = 24; i < 28; ++i) { sp_a[static_cast<size_t>(i)] = 5 + i; sp_b[static_cast<size_t>(i)] = 20 + i; }
 
-      spec::BatchRequest r_ref_a{}, r_ref_b{};
-      r_ref_a.prompt_tokens = sp_a; r_ref_a.max_new_tokens = 8; r_ref_a.cfg.temperature = 0.0f; r_ref_a.want_logprobs = true; r_ref_a.top_logprobs = 5;
-      r_ref_b.prompt_tokens = sp_b; r_ref_b.max_new_tokens = 8; r_ref_b.cfg.temperature = 0.0f; r_ref_b.want_logprobs = true; r_ref_b.top_logprobs = 5;
-      const auto res_ref_a = sched.run(r_ref_a);
-      const auto res_ref_b = sched.run(r_ref_b);
+        spec::BatchRequest r_ref_a{}, r_ref_b{};
+        r_ref_a.prompt_tokens = sp_a; r_ref_a.max_new_tokens = 8; r_ref_a.cfg.temperature = 0.0f; r_ref_a.want_logprobs = true; r_ref_a.top_logprobs = 5;
+        r_ref_b.prompt_tokens = sp_b; r_ref_b.max_new_tokens = 8; r_ref_b.cfg.temperature = 0.0f; r_ref_b.want_logprobs = true; r_ref_b.top_logprobs = 5;
+        const auto res_ref_a = sched.run(r_ref_a);
+        const auto res_ref_b = sched.run(r_ref_b);
 
-      // Now run 4 concurrent requests simultaneously via atomic `submit_batch` (2x sp_a + 2x sp_b)!
-      auto hs = sched.submit_batch({r_ref_a, r_ref_b, r_ref_a, r_ref_b});
-      const auto c0 = hs[0]->wait();
-      const auto c1 = hs[1]->wait();
-      const auto c2 = hs[2]->wait();
-      const auto c3 = hs[3]->wait();
+        // Now run 4 concurrent requests simultaneously via atomic `submit_batch` (2x sp_a + 2x sp_b)!
+        auto hs = sched.submit_batch({r_ref_a, r_ref_b, r_ref_a, r_ref_b});
+        const auto c0 = hs[0]->wait();
+        const auto c1 = hs[1]->wait();
+        const auto c2 = hs[2]->wait();
+        const auto c3 = hs[3]->wait();
 
-      const bool par_ok = (c0.spec.tokens == res_ref_a.spec.tokens) &&
-                          (c1.spec.tokens == res_ref_b.spec.tokens) &&
-                          (c2.spec.tokens == res_ref_a.spec.tokens) &&
-                          (c3.spec.tokens == res_ref_b.spec.tokens) &&
-                          (c0.logprobs.size() == c0.spec.tokens.size()) &&
-                          (!c0.logprobs.empty() && c0.logprobs[0].top_logprobs.size() == 5 && std::isfinite(c0.logprobs[0].logprob)) &&
-                          (c0.spec.reused_prefix_tokens >= 16 && c1.spec.reused_prefix_tokens >= 16);
-      if (!par_ok) ++failures;
-      std::printf(" [%s] ContinuousBatchScheduler (C=4 Paged+Radix KV + Logprobs): C=1-vs-C=4=%s, reused=%d/%d tok, top_lp=%zu\n",
-                  par_ok ? "PASS" : "FAIL",
-                  (c0.spec.tokens == res_ref_a.spec.tokens && c1.spec.tokens == res_ref_b.spec.tokens) ? "EXACT" : "DIFF",
-                  c0.spec.reused_prefix_tokens, c1.spec.reused_prefix_tokens,
-                  c0.logprobs.empty() ? 0 : c0.logprobs[0].top_logprobs.size());
+        const bool par_ok = (c0.spec.tokens == res_ref_a.spec.tokens) &&
+                            (c1.spec.tokens == res_ref_b.spec.tokens) &&
+                            (c2.spec.tokens == res_ref_a.spec.tokens) &&
+                            (c3.spec.tokens == res_ref_b.spec.tokens) &&
+                            (c0.logprobs.size() == c0.spec.tokens.size()) &&
+                            (!c0.logprobs.empty() && c0.logprobs[0].top_logprobs.size() == 5 && std::isfinite(c0.logprobs[0].logprob)) &&
+                            (c0.spec.reused_prefix_tokens >= 16 && c1.spec.reused_prefix_tokens >= 16);
+        if (!par_ok) ++failures;
+        std::printf(" [%s] ContinuousBatchScheduler (C=4 Paged+Radix KV + Logprobs): C=1-vs-C=4=%s, reused=%d/%d tok, top_lp=%zu\n",
+                    par_ok ? "PASS" : "FAIL",
+                    (c0.spec.tokens == res_ref_a.spec.tokens && c1.spec.tokens == res_ref_b.spec.tokens) ? "EXACT" : "DIFF",
+                    c0.spec.reused_prefix_tokens, c1.spec.reused_prefix_tokens,
+                    c0.logprobs.empty() ? 0 : c0.logprobs[0].top_logprobs.size());
+      }
+
+      // 3b) 1-GPU Paged-KV slot_id=1 Isolation + truncate_slot_kv() + COW + release_slot_kv() Check
+      {
+        for (int s = 0; s < 4; ++s) engb.release_slot_kv(s);
+
+        // Two 36-token prompts sharing a 32-token (2-block) prefix and diverging at tokens [32..35]
+        std::vector<int32_t> p_iso0(36), p_iso1(36);
+        for (int i = 0; i < 32; ++i) {
+          p_iso0[static_cast<size_t>(i)] = 2 + ((i * 5) % (V - 4));
+          p_iso1[static_cast<size_t>(i)] = p_iso0[static_cast<size_t>(i)];
+        }
+        for (int i = 32; i < 36; ++i) {
+          p_iso0[static_cast<size_t>(i)] = 3 + ((i * 3) % (V - 6));
+          p_iso1[static_cast<size_t>(i)] = 4 + ((i * 7) % (V - 6));
+        }
+        const int32_t tok_s0_a = 7 % V;
+        const int32_t tok_s0_b = 11 % V;
+        const int32_t tok_s1_a = 13 % V;
+        const int32_t tok_s1_b = 19 % V;
+
+        // Reference logits from single-slot unpaged eng1
+        std::vector<float> ref_s0_a(V), ref_s0_b(V), ref_s1_a(V), ref_s1_b(V);
+        eng1.reset_kv();
+        (void)eng1.prefill(p_iso0, nullptr);
+        const int32_t ref_am_s0_a = eng1.decode_one(tok_s0_a, ref_s0_a.data());
+        const int32_t ref_am_s0_b = eng1.decode_one(tok_s0_b, ref_s0_b.data());
+
+        eng1.reset_kv();
+        (void)eng1.prefill(std::span<const int32_t>(p_iso1.data(), 20), nullptr);
+        const int32_t ref_am_s1_a = eng1.decode_one(tok_s1_a, ref_s1_a.data());
+        const int32_t ref_am_s1_b = eng1.decode_one(tok_s1_b, ref_s1_b.data());
+
+        // Populate slot 0 (full 36 tokens) and non-zero slot 1 (shares 32-tok prefix -> 2 shared/sealed blocks + tail block)
+        const int sh0 = engb.prepare_slot_prefix(0, p_iso0, /*allow_prefix_share=*/false);
+        (void)engb.prefill_slot(0, p_iso0, nullptr);
+        engb.commit_slot_prefix_tokens(0, p_iso0, true);
+
+        const int sh1 = engb.prepare_slot_prefix(1, p_iso1, /*allow_prefix_share=*/true);
+        const auto s1_suffix = std::span<const int32_t>(p_iso1).subspan(static_cast<size_t>(sh1));
+        (void)engb.prefill_slot(1, s1_suffix, nullptr);
+        engb.commit_slot_prefix_tokens(1, s1_suffix, true);
+
+        const bool pre_trunc_ok = (sh0 == 0) && (sh1 == 32) &&
+                                  (engb.slot_seq_len(0) == 36) && (engb.slot_seq_len(1) == 36) &&
+                                  (engb.slot_allocated_kv_blocks(0) == 3) && (engb.slot_allocated_kv_blocks(1) == 3);
+
+        // Truncate non-zero slot 1 to pos 20 (mid-block inside shared/sealed block 1; frees tail block 2)
+        engb.truncate_slot_kv(1, 20);
+        const bool trunc_ok = (engb.slot_seq_len(1) == 20) && (engb.slot_allocated_kv_blocks(1) == 2) &&
+                              (engb.slot_seq_len(0) == 36) && (engb.slot_allocated_kv_blocks(0) == 3);
+
+        // Step A: simultaneous decode on slot 0 & truncated slot 1 -> commit_batch_paths COW-clones slot 1's shared block 1!
+        const engine::BatchSeqWindow win_a[2] = {{0, {tok_s0_a}, {}}, {1, {tok_s1_a}, {}}};
+        int32_t am_a[2] = {-1, -1};
+        engb.evaluate_batch(win_a, am_a, /*keep_device_logits=*/true);
+        std::vector<float> got_s0_a(V), got_s1_a(V);
+        engb.copy_logit_row(0, got_s0_a.data());
+        engb.copy_logit_row(1, got_s1_a.data());
+        const engine::BatchSlotCommit com_a[2] = {{0, {0}}, {1, {0}}};
+        engb.commit_batch_paths(com_a);
+
+        // Step B: second decode verifying committed COW KV on slot 1 AND untouched shared KV on slot 0!
+        const engine::BatchSeqWindow win_b[2] = {{0, {tok_s0_b}, {}}, {1, {tok_s1_b}, {}}};
+        int32_t am_b[2] = {-1, -1};
+        engb.evaluate_batch(win_b, am_b, /*keep_device_logits=*/true);
+        std::vector<float> got_s0_b(V), got_s1_b(V);
+        engb.copy_logit_row(0, got_s0_b.data());
+        engb.copy_logit_row(1, got_s1_b.data());
+
+        // Release slot 1 and verify slot 0 remains completely intact
+        engb.release_slot_kv(1);
+        const bool rel1_ok = (engb.slot_seq_len(1) == 0) && (engb.slot_allocated_kv_blocks(1) == 0) &&
+                             (engb.slot_seq_len(0) == 37) && (engb.slot_allocated_kv_blocks(0) == 3);
+
+        // Re-verify slot 0 after slot 1 release
+        const engine::BatchSeqWindow win_s0_only[1] = {{0, {tok_s0_b}, {}}};
+        int32_t am_s0_post[1] = {-1};
+        engb.evaluate_batch(win_s0_only, am_s0_post, /*keep_device_logits=*/true);
+        std::vector<float> got_s0_post(V);
+        engb.copy_logit_row(0, got_s0_post.data());
+
+        engb.release_slot_kv(0);
+        const bool rel0_ok = (engb.slot_seq_len(0) == 0) && (engb.slot_allocated_kv_blocks(0) == 0) &&
+                             (engb.paged_kv_stats().blocks_active == 0);
+
+        float max_iso_diff = 0.0f;
+        bool iso_fin = true;
+        auto cmp_vec = [&](const std::vector<float>& a, const std::vector<float>& b) {
+          for (int i = 0; i < V; ++i) {
+            const float d = std::fabs(a[static_cast<size_t>(i)] - b[static_cast<size_t>(i)]);
+            if (!std::isfinite(d)) { iso_fin = false; return; }
+            max_iso_diff = std::max(max_iso_diff, d);
+          }
+        };
+        cmp_vec(ref_s0_a, got_s0_a);
+        cmp_vec(ref_s0_b, got_s0_b);
+        cmp_vec(ref_s0_b, got_s0_post);
+        cmp_vec(ref_s1_a, got_s1_a);
+        cmp_vec(ref_s1_b, got_s1_b);
+
+        const bool ok_slot1_iso = pre_trunc_ok && trunc_ok && rel1_ok && rel0_ok && iso_fin &&
+                                  (max_iso_diff < 1e-4f) &&
+                                  (am_a[0] == ref_am_s0_a) && (am_a[1] == ref_am_s1_a) &&
+                                  (am_b[0] == ref_am_s0_b) && (am_b[1] == ref_am_s1_b) &&
+                                  (am_s0_post[0] == ref_am_s0_b);
+        if (!ok_slot1_iso) ++failures;
+        std::printf(" [%s] Paged-KV slot_id=1 Isolation + truncate_slot_kv() + COW + release_slot_kv(): sh1=%d, max_diff=%.2e\n",
+                    ok_slot1_iso ? "PASS" : "FAIL", sh1, max_iso_diff);
+      }
 
       // 4) Regression checks for `supports_batched_prefill` gating (LongRoPE & non-uniform SWA) +
       //    sequential fallback `keep_device_logits` preservation (`kv_fp4` / `!supports_batched_prefill`)!

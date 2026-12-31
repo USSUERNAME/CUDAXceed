@@ -430,7 +430,7 @@ CpuLaneStats CpuLane::stats() const {
       }
     }
     s.busy_us += rd(w->st.busy_us);
-    for (int t = 0; t < 64; ++t) {
+    for (int t = 0; t < CpuLaneStats::kMaxTypes; ++t) {
       const uint64_t n = rd(w->st.chunk_n[t]);
       if (n) {
         s.chunk_us[t] = (s.chunk_us[t] * static_cast<double>(s.chunk_n[t]) + rd(w->st.chunk_us[t]) * static_cast<double>(n)) /
@@ -450,7 +450,7 @@ CpuLaneStats CpuLane::stats() const {
   s.numa_local_chunks -= base_.numa_local_chunks, s.numa_steal_chunks -= base_.numa_steal_chunks;
   s.busy_us -= base_.busy_us;
   s.dq_chunks -= base_.dq_chunks, s.dq_skipped -= base_.dq_skipped, s.dq_items -= base_.dq_items, s.dq_busy_us -= base_.dq_busy_us;
-  for (int t = 0; t < 64; ++t) s.chunk_n[t] -= base_.chunk_n[t];
+  for (int t = 0; t < CpuLaneStats::kMaxTypes; ++t) s.chunk_n[t] -= base_.chunk_n[t];
   s.sum_n -= base_.sum_n;
   return s;
 }
@@ -875,7 +875,7 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
       if (path & kPathR4) bump(w->st.r4_chunks, uint64_t{1});
       if (path & kPathCc) bump(w->st.cc_chunks, uint64_t{1});
       const LayerFmt& lf = L_[it->layer];
-      const uint32_t ty = lf.t_gu & 63;
+      const uint32_t ty = lf.t_gu < static_cast<uint32_t>(CpuLaneStats::kMaxTypes) ? lf.t_gu : 0u;
       const double per = dt / std::max(1, T) * cpu::kChunk / std::max(1, lf.cb[c + 1] - lf.cb[c]);  // per 64-neuron chunk
       const double rt = dt * cpu::kChunk / std::max(1, lf.cb[c + 1] - lf.cb[c]);  // wall-clock chunk time across all rows
       static const bool dyn_ewma_clamp = [] {

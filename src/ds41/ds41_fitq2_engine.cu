@@ -785,6 +785,7 @@ struct Ds41Fitq2Engine::Impl {
 
   void step_one_token(int slot_id, Slot& sl, int32_t tok, bool want_logits,
                       std::vector<float>* logits_out, int32_t* argmax_out) {
+    check_cuda(cudaSetDevice(cfg.device), "ds41_fitq2.set_device");
     if (sl.pos >= cfg.max_context) fail("ds41_fitq2: slot exceeded max_context {}", cfg.max_context);
     const bool use_a8 = !cfg.exact_mode;
 
@@ -991,6 +992,7 @@ int Ds41Fitq2Engine::position(int slot) const {
 void Ds41Fitq2Engine::forward_tokens(int slot, const std::vector<int32_t>& tokens,
                                      bool want_last_logits, std::vector<float>* logits_out,
                                      int32_t* argmax_out) {
+  check_cuda(cudaSetDevice(impl_->cfg.device), "ds41_fitq2.set_device");
   if (slot < 0 || slot >= static_cast<int>(impl_->slots.size()) || !impl_->slots[static_cast<size_t>(slot)].in_use) {
     fail("ds41_fitq2: invalid slot {}", slot);
   }

@@ -143,7 +143,7 @@ inline CpuActQ8Policy resolve_cpu_act_q8(bool has_explicit_cpu_act, bool explici
     return out;
   }
   out.e2 = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
-  out.fitq = any_fitq_q8_layer;
+  out.fitq = (fv < 0.95) && any_fitq_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
   return out;
 }
 
@@ -222,11 +222,12 @@ struct CpuLaneStats {
   // Deferred CPU queue (low priority, not in busy_us / chunk_us): chunks computed, chunks skipped (cancelled), cells summed
   uint64_t dq_chunks = 0, dq_skipped = 0, dq_items = 0;
   double dq_busy_us = 0;
+  static constexpr int kMaxTypes = 128;
   // EWMA compute time of one 64-neuron chunk (T = 1 equivalent: time / rows x 64 / chunk neurons) by gate/up ggml type
-  double chunk_us[64] = {};
-  uint64_t chunk_n[64] = {};
+  double chunk_us[kMaxTypes] = {};
+  uint64_t chunk_n[kMaxTypes] = {};
   // EWMA of the wall-clock time of one 64-neuron chunk across all rows (time x 64 / chunk neurons), unit of T_cpu rounds
-  double chunk_rt_us[64] = {};
+  double chunk_rt_us[kMaxTypes] = {};
   // EWMA of the last finisher's sum of one item (all rows), part of the CPU fixed cost L0
   double sum_us = 0;
   uint64_t sum_n = 0;

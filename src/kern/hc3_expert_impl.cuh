@@ -41,6 +41,7 @@
 #include "kern/fitq_hc3.cuh"
 #include "kern/xq_moe_hc3.cuh"
 #include "kern/expert_lane_layout.h"
+#include "kern/type_bitset.h"
 #include "quant/nvfp4.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_common_sm120.cuh"
@@ -1652,8 +1653,8 @@ inline int iq4_q4k_env() {
 bool iq4_q4k_on(int rows) {
   const int e = iq4_q4k_env();
   if (e >= 0) return e != 0;
-#if defined(CX_ARCH_PACK_AMPERE)
-  // On sm_80 Ampere: enable 2-limb exact-grade (rel RMS 3.3e-5, dKL ~1e-6) grouped hc3 for IQ4_XS / Q4_K at R>=2;
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
+  // On sm_80+ Ampere+: enable 2-limb exact-grade (rel RMS 3.3e-5, dKL ~1e-6) grouped hc3 for IQ4_XS / Q4_K at R>=2;
   // R=1 uses zero-overhead FP32 exact-grade expert_down4_k256 (0 group reuse at R=1).
   return rows >= 2;
 #else
@@ -1661,7 +1662,7 @@ bool iq4_q4k_on(int rows) {
   return false;
 #endif
 }
-// VX_HC3_NVFP4  1 = serve T_MXFP4 (39) / T_NVFP4 (54) gate/up + down in hc3 (on sm_80 Ampere: auto at R>=2)
+// VX_HC3_NVFP4  1 = serve T_MXFP4 (39) / T_NVFP4 (54) gate/up + down in hc3 (on sm_80+ Ampere+: auto at R>=2)
 inline int nvfp4_env() {
   const char* v = std::getenv("VX_HC3_NVFP4");
   return (v && *v) ? (std::atoi(v) != 0 ? 1 : 0) : -1;
@@ -1669,7 +1670,7 @@ inline int nvfp4_env() {
 bool nvfp4_on(int rows) {
   const int e = nvfp4_env();
   if (e >= 0) return e != 0;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_HAS_SM80_PLUS)
   return rows >= 2;
 #else
   (void)rows;
@@ -1686,18 +1687,20 @@ inline int imma_mode() {
 struct Knobs {
   // Production default: gulop on q8_1 x (gu 1) + q8_1 down (dn 1) + weighted unit split (guw 1) across all layers (lmin 0)
   int gu = 1, dn = 1;
-  uint64_t gu_types = ~0ull, gu_types_v4 = 0ull, dn_types = ~0ull;
+  GgmlTypeBitset gu_types = GgmlTypeBitset::all();
+  GgmlTypeBitset gu_types_v4 = GgmlTypeBitset::none();
+  GgmlTypeBitset dn_types = GgmlTypeBitset::all();
   int lmin = 0, early_gu = 2, early_dn = 0;
   int guw = 1;
   bool gu_set = false, dn_set = false;
 };
-inline uint64_t env_types(const char* name) {
+inline GgmlTypeBitset env_types(const char* name) {
   const char* v = std::getenv(name);
-  if (!v || !*v) return ~0ull;
-  uint64_t m = 0;
+  if (!v || !*v) return GgmlTypeBitset::all();
+  GgmlTypeBitset m = GgmlTypeBitset::none();
   for (const char* p = v; *p;) {
     const int t = std::atoi(p);
-    if (t >= 0 && t < 64) m |= 1ull << t;
+    m.set(t);
     while (*p && *p != ',') ++p;
     if (*p == ',') ++p;
   }
@@ -1708,8 +1711,8 @@ inline const Knobs& knobs() {
     Knobs r;
     if (const char* v = std::getenv("VX_HC3_GU")) { r.gu = std::atoi(v); r.gu_set = true; }
     if (const char* v = std::getenv("VX_HC3_DN")) { r.dn = std::atoi(v); r.dn_set = true; }
-    const uint64_t raw_gu = env_types("VX_HC3_GU_TYPES");
-    constexpr uint64_t kV4GuMask = (1ull << T_Q4_K) | (1ull << T_IQ4_XS);
+    const GgmlTypeBitset raw_gu = env_types("VX_HC3_GU_TYPES");
+    constexpr GgmlTypeBitset kV4GuMask = GgmlTypeBitset::from_lo((1ull << T_Q4_K) | (1ull << T_IQ4_XS));
     // Keep bits 12 / 23 in gu_types_v4; rows-aware iq4_q4k_on(rows) gates activation per launch
     r.gu_types = raw_gu & ~kV4GuMask;
     r.gu_types_v4 = raw_gu & kV4GuMask;
@@ -1717,9 +1720,12 @@ inline const Knobs& knobs() {
     if (const char* v = std::getenv("VX_HC3_LMIN")) { r.lmin = std::atoi(v); }
     if (const char* v = std::getenv("VX_HC3_EARLY"); v && *v) { std::sscanf(v, "%d,%d", &r.early_gu, &r.early_dn); }
     if (const char* v = std::getenv("VX_HC3_GUW")) r.guw = std::atoi(v);
-    std::fprintf(stderr, "hc3 knobs: gu %d dn %d gu_types %llx dn_types %llx lmin %d early %d,%d guw %d imma %d\n", r.gu, r.dn,
-                 (unsigned long long) (r.gu_types | r.gu_types_v4), (unsigned long long) r.dn_types, r.lmin, r.early_gu, r.early_dn,
-                 r.guw, imma_mode());
+    const GgmlTypeBitset gu_all = r.gu_types | r.gu_types_v4;
+    std::fprintf(stderr, "hc3 knobs: gu %d dn %d gu_types %016llx:%016llx dn_types %016llx:%016llx lmin %d early %d,%d guw %d imma %d\n",
+                 r.gu, r.dn,
+                 (unsigned long long) gu_all.hi, (unsigned long long) gu_all.lo,
+                 (unsigned long long) r.dn_types.hi, (unsigned long long) r.dn_types.lo,
+                 r.lmin, r.early_gu, r.early_dn, r.guw, imma_mode());
     return r;
   }();
   return k;
@@ -2487,34 +2493,34 @@ int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer
   const bool k_ok = (d.n_used == 10 || d.n_used == 8);
   if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return 0;
   if (!serves(gu_type, d, cells, layer)) return 0;
-  // XQ v2.2 Blk128F16 (ids 80..92, 96..108 >= 64 -> must bypass uint64_t gu_mask shift!) uses fused R_128 FitqAct128 prep!
+  const Knobs& K = knobs();
+  const GgmlTypeBitset gu_mask = K.gu_types | K.gu_types_v4;
+  // XQ v2.2 Blk128F16 (ids 80..92, 96..108) uses fused R_128 FitqAct128 prep.
   if (vx::kern::xq_k::is_xq_blk128(gu_type)) {
-    const Knobs& K = knobs();
+    if (!gu_mask.test(gu_type)) return 0;
     const int gsel = K.gu_set ? K.gu : 1;
     return gsel == 1 ? 1 : 0;
   }
-  // Blackwell native VTQ (ids 64..69 >= 64 -> must bypass uint64_t gu_mask shift!) & FP4 use fused route+prep for G->groups!
+  // Blackwell native VTQ (ids 64..69) & FP4 use fused route+prep for G->groups!
   if (bw_fp4_hc3_active() && (vx::quant::vtq::is_vtq(gu_type) || gu_type == T_GGML_NVFP4 ||
                               gu_type == T_MXFP4 || gu_type == T_NVFP4)) {
-    return 1;
+    return gu_mask.test(gu_type) ? 1 : 0;
   }
-  // Volta sm_70 canonical VTQ (ids 64..69 >= 64 -> bypass uint64_t gu_mask shift!) uses fused route+prep with VtqAct128!
+  // Volta sm_70 canonical VTQ (ids 64..69) uses fused route+prep with VtqAct128!
   if (volta_vtq_hc3_active() && vx::quant::vtq::is_vtq(gu_type)) {
-    const Knobs& K = knobs();
+    if (!gu_mask.test(gu_type)) return 0;
     const int gsel = K.gu_set ? K.gu : 1;
     return gsel == 1 ? 1 : 0;
   }
   const int rows = cells / d.n_used;
-  const Knobs& K = knobs();
   const int base_gu = vx::kern::lane::base(gu_type);
   const bool is_iq4_q4k = (base_gu == T_IQ4_XS || base_gu == T_Q4_K);
   const int def_gu = is_iq4_q4k ? 2 : 1;
   const int gsel = K.gu_set ? K.gu : def_gu;
-  const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = is_iq4_q4k && !iq4_q4k_on(rows);
-  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
+  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask.test(base_gu)) ? gsel : 0;
   (void)down_type;
   if (vx::quant::fitq::is_fitq(gu_type)) return gum == 1 ? 1 : 0;
   return (gum == 1 || gum == 2) ? gum : 0;
@@ -2687,7 +2693,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const int def_dn = dn_is_iq4_q4k ? 2 : 1;
   const int gsel = ea ? K.early_gu : (K.gu_set ? K.gu : (use_av_q8 ? def_gu : (gu_is_iq4_q4k ? 2 : K.gu)));
   const int dsel = ea ? K.early_dn : (K.dn_set ? K.dn : (use_av_q8 ? def_dn : (dn_is_iq4_q4k ? 2 : K.dn)));
-  const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
+  const GgmlTypeBitset gu_mask = K.gu_types | K.gu_types_v4;
   const bool gu_xq = vx::kern::xq_k::is_xq_blk128(gu_type) && ((d.H % 128) == 0);
   const bool dn_xq_ok = vx::kern::xq_k::is_xq_blk128(down_type) && ((d.ff % 128) == 0);
   const bool volta_vtq_on = volta_vtq_hc3_active();
@@ -2696,7 +2702,8 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
-  const bool gu_mask_ok = gu_xq || gu_vtq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
+  const bool gu_type_ok = (base_gu < 64) ? true : (gu_xq || gu_vtq);
+  const bool gu_mask_ok = gu_type_ok && gu_mask.test(base_gu);
   const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask_ok) ? gsel : 0;
   const bool dn_q8_ok = (q8_on() || iq4_q4k_on(rows)) && down_type == T_Q8_0;
   const bool dn_nvfp4_ok = nvfp4_on(rows) && (down_type == T_MXFP4 || down_type == T_NVFP4);
@@ -2706,7 +2713,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const bool gu_fitq = vx::quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
   const bool gu_r128 = gu_fitq || gu_xq;
   const bool dn_r128_ok = dn_fitq_ok || dn_xq_ok;
-  const bool dn_mask_ok = dn_xq_ok || dn_vtq_ok || (down_type >= 0 && down_type < 64 && (((K.dn_types >> down_type) & 1ull) != 0ull));
+  const bool dn_mask_ok = K.dn_types.test(down_type);
   const bool dnq = (dsel == 1 || (dsel == 2 && (dn_r128_ok || dn_vtq_ok))) && dn_mask_ok &&
                    (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok || dn_r128_ok || dn_vtq_ok);
   const bool dn2 = dsel == 2 && !dn_r128_ok && !dn_vtq_ok && dn_mask_ok &&

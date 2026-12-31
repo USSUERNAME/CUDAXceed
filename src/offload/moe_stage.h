@@ -32,6 +32,8 @@
 #include "offload/ssd_regime.h"
 
 typedef struct CUstream_st* cudaStream_t;
+typedef struct CUgraph_st* cudaGraph_t;
+typedef struct CUgraphExec_st* cudaGraphExec_t;
 
 namespace vx::tier {
 class ExpertTier;  // S5 (src/tier/expert_tier.h)

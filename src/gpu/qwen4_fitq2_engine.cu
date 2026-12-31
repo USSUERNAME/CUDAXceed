@@ -3,14 +3,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <numeric>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 
 #include "core/error.h"
@@ -1305,19 +1308,106 @@ std::string Qwen4Fitq2Engine::load_report() const { return impl_->report; }
 
 namespace {
 
+int parse_q4f2_device(std::string_view raw_spec) {
+  auto trim_sv = [](std::string_view sv) -> std::string {
+    size_t b = 0, e = sv.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+    return std::string(sv.substr(b, e - b));
+  };
+  auto lower_str = [](std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  std::string tok = trim_sv(raw_spec);
+  // Take first entry if a comma/semicolon list was passed via `--stages`.
+  const size_t sep = tok.find_first_of(",;");
+  if (sep != std::string::npos) tok = trim_sv(std::string_view(tok).substr(0, sep));
+  // Strip optional `:layers` suffix while preserving PCI bus IDs (`0000:01:00.0`).
+  const size_t c1 = tok.find(':');
+  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos &&
+      tok.find('.', c1 + 1) == std::string::npos) {
+    tok = tok.substr(0, c1);
+  }
+  const std::string tl = lower_str(tok);
+  if (tl.empty() || tl == "auto" || tl == "all") return 0;
+
+  int n_devs = 0;
+  if (cudaGetDeviceCount(&n_devs) != cudaSuccess) {
+    (void)cudaGetLastError();
+    n_devs = 0;
+  }
+
+  bool all_digits = true;
+  for (char ch : tok) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    char* endp = nullptr;
+    const long long idx = std::strtoll(tok.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || idx < 0 || idx > 1024 || (n_devs > 0 && idx >= n_devs)) {
+      fail("qwen4_fitq2: invalid CUDA device index '{}' ({} visible device(s))", tok, n_devs);
+    }
+    return static_cast<int>(idx);
+  }
+
+  int pci_dev = -1;
+  if (cudaDeviceGetByPCIBusId(&pci_dev, tok.c_str()) == cudaSuccess && pci_dev >= 0) {
+    return pci_dev;
+  }
+  (void)cudaGetLastError();
+
+  for (int i = 0; i < n_devs; ++i) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, i) == cudaSuccess) {
+      char uuid_buf[64];
+      const auto* b = reinterpret_cast<const unsigned char*>(prop.uuid.bytes);
+      std::snprintf(uuid_buf, sizeof(uuid_buf),
+                    "gpu-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+      const std::string ul(uuid_buf);
+      if (ul == tl || (tl.size() >= 6 && ul.rfind(tl, 0) == 0)) return i;
+    }
+    char bus_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_buf, static_cast<int>(sizeof(bus_buf)), i) == cudaSuccess) {
+      const std::string bl = lower_str(bus_buf);
+      if (bl == tl || (tl.size() >= 2 && bl.find(tl) != std::string::npos)) return i;
+    }
+  }
+  (void)cudaGetLastError();
+  fail("qwen4_fitq2: unknown or unavailable GPU specifier '{}'", tok);
+}
+
 Config parse_cfg(const std::map<std::string, std::string>& opt) {
   Config c;
   auto get = [&](const char* k, const char* d) -> std::string {
     auto it = opt.find(k);
     return it == opt.end() ? std::string(d) : it->second;
   };
-  if (opt.count("device")) c.device = std::stoi(get("device", "0"));
-  if (opt.count("max-requests")) c.max_requests = std::max(1, std::stoi(get("max-requests", "4")));
-  if (opt.count("max-context")) c.max_context = std::max(64, std::stoi(get("max-context", "8192")));
-  else if (opt.count("ctx")) c.max_context = std::max(64, std::stoi(get("ctx", "8192")));
+  if (opt.count("device") && !get("device", "").empty()) {
+    c.device = parse_q4f2_device(get("device", "0"));
+  } else if (opt.count("stages") && !get("stages", "").empty()) {
+    c.device = parse_q4f2_device(get("stages", "0"));
+  } else if (opt.count("devices") && !get("devices", "").empty()) {
+    c.device = parse_q4f2_device(get("devices", "0"));
+  }
+  if (!get("max-requests", "").empty()) c.max_requests = std::max(1, std::stoi(get("max-requests", "4")));
+  else if (!get("slots", "").empty()) c.max_requests = std::max(1, std::stoi(get("slots", "4")));
+  else if (!get("max-slots", "").empty()) c.max_requests = std::max(1, std::stoi(get("max-slots", "4")));
+  if (!get("max-context", "").empty()) c.max_context = std::max(64, std::stoi(get("max-context", "8192")));
+  else if (!get("ctx", "").empty()) c.max_context = std::max(64, std::stoi(get("ctx", "8192")));
   if (opt.count("expert-vram-gb")) c.expert_vram_gb = std::stod(get("expert-vram-gb", "-1"));
   if (opt.count("vram-margin-gb")) c.vram_margin_gb = std::stod(get("vram-margin-gb", "0.5"));
-  if (opt.count("mode") && get("mode", "") == "exact") c.exact_mode = true;
+  std::string mode_val = get("mode", "");
+  if (mode_val.empty()) {
+    if (const char* em = std::getenv("VX_MODE"); em && *em) mode_val = em;
+  }
+  for (char& ch : mode_val) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (mode_val == "exact" || mode_val == "reproducible") c.exact_mode = true;
   return c;
 }
 
@@ -1336,6 +1426,8 @@ class Qwen4Fitq2ServeBackend final : public serve::Backend {
     info_.expert_residency = eng_.expert_residency();
     info_.n_embd = eng_.n_embd();
     info_.logprobs = true;
+    info_.supports_lang_guard = false;
+    info_.supports_ko_en_penalty = false;
     notes += eng_.load_report();
   }
 
@@ -1365,14 +1457,22 @@ class Qwen4Fitq2ServeBackend final : public serve::Backend {
         spec::SamplerState st_next = spec::advance(*it.st, *it.cfg, it.root).committed();
         spec::apply_mask_and_penalties(logits, *it.cfg, st_next);
         const auto dist = spec::truncate_softmax(logits, *it.cfg);
-        if (!dist.empty()) {
-          if (it.cfg->greedy()) {
-            next_tok = dist.argmax();
-          } else {
-            const double u = spec::uniform(it.seed, eng_.position(it.slot), 0, 0, spec::Draw::Plain);
-            const int32_t idx = spec::sample_index(dist, u);
-            next_tok = dist.tok[static_cast<size_t>(std::clamp<int32_t>(idx, 0, static_cast<int32_t>(dist.size()) - 1))];
+        if (dist.empty()) {
+          if (items.size() == 1) {
+            fail_request(it.slot, "grammar masked all tokens");
           }
+          it.out.clear();
+          it.logprobs.clear();
+          it.error_status = 400;
+          it.error_msg = "grammar masked all tokens";
+          continue;
+        }
+        if (it.cfg->greedy()) {
+          next_tok = dist.argmax();
+        } else {
+          const double u = spec::uniform(it.seed, eng_.position(it.slot), 0, 0, spec::Draw::Plain);
+          const int32_t idx = spec::sample_index(dist, u);
+          next_tok = dist.tok[static_cast<size_t>(std::clamp<int32_t>(idx, 0, static_cast<int32_t>(dist.size()) - 1))];
         }
         *it.st = std::move(st_next);
       }
@@ -1456,7 +1556,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 int run_cli_kcheck(const gguf::ModelFiles& /*mf*/, const model::ModelBinding& /*mb*/,
                    const std::map<std::string, std::string>& opt) {
-  const int dev = opt.count("device") ? std::stoi(opt.at("device")) : 0;
+  const int dev = opt.count("device") ? parse_q4f2_device(opt.at("device")) : 0;
   return fitq2::gpu::run_fitq2_moe_synthetic_kcheck(dev) == 0 ? 0 : 2;
 }
 

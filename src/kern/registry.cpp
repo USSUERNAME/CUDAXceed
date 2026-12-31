@@ -98,6 +98,8 @@ void apply_mode_preset(Selection& sel, const ModePreset& preset) {
       if (sel.pf_far_topk != 0) add_opt_if_enabled("pf_far");
       add_opt_if_enabled("relax");
       add_opt_if_enabled("tail-skip-r7");
+      add_opt_if_enabled("q2-live-r7");
+      add_opt_if_enabled("cpu-act-q8");
     }
     // S5 window-tail opt-ins (tier-window-tail / tail-skip-aggr) depend on s3_tail_skip (tail-skip-r7).
     // Bundle the prerequisite automatically while honoring explicit --disable tail-skip-r7 / s3_tail_skip / s3.

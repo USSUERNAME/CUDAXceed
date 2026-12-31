@@ -896,6 +896,32 @@ target_include_directories(vx-loss-policy-fixture PRIVATE src)
 target_link_libraries(vx-loss-policy-fixture PRIVATE vxhost)
 add_test(NAME vx-loss-policy-fixture COMMAND vx-loss-policy-fixture)
 
+add_executable(vx-realworld-hardening-fixture tests/realworld_hardening_fixture.cpp)
+if(CX_ENABLE_DENSE_MODELS)
+  target_include_directories(vx-realworld-hardening-fixture BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/dense")
+  target_compile_definitions(vx-realworld-hardening-fixture PRIVATE CX_ENABLE_DENSE_MODELS=1)
+endif()
+target_include_directories(vx-realworld-hardening-fixture PRIVATE src)
+target_link_libraries(vx-realworld-hardening-fixture PRIVATE vxhost vxserve)
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
+  target_compile_definitions(vx-realworld-hardening-fixture PRIVATE CX_ENABLE_DS41=1)
+endif()
+if(CX_ENABLE_DENSE_MODELS)
+  target_link_libraries(vx-realworld-hardening-fixture PRIVATE vxdense_host)
+endif()
+if(VX_CUDA)
+  target_compile_definitions(vx-realworld-hardening-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-realworld-hardening-fixture PRIVATE vxcuda)
+  if(CX_ENABLE_DENSE_MODELS)
+    target_link_libraries(vx-realworld-hardening-fixture PRIVATE vxdense_cuda)
+  endif()
+endif()
+if(MSVC)
+  target_compile_options(vx-realworld-hardening-fixture PRIVATE /wd4100 /wd4189 /wd4244 /wd4267 /wd4324 /wd4456 /wd4458)
+endif()
+add_test(NAME vx-realworld-hardening-fixture COMMAND vx-realworld-hardening-fixture)
+set_tests_properties(vx-realworld-hardening-fixture PROPERTIES TIMEOUT 30)
+
 add_executable(vx-p1-lease-bulk-fixture tests/p1_lease_bulk_fixture.cpp)
 target_include_directories(vx-p1-lease-bulk-fixture PRIVATE src)
 target_compile_definitions(vx-p1-lease-bulk-fixture PRIVATE VX_P1_BULK_CHECKS=1)
@@ -1196,6 +1222,21 @@ if(Python3_Interpreter_FOUND)
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py
     )
     set_tests_properties(vx-export-fork-selftest PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_staged_converters.py")
+    execute_process(
+      COMMAND ${Python3_EXECUTABLE} -B -c "import numpy"
+      RESULT_VARIABLE _VX_PY_HAS_NUMPY
+      OUTPUT_QUIET
+      ERROR_QUIET
+    )
+    if(_VX_PY_HAS_NUMPY EQUAL 0)
+      add_test(
+        NAME vx-staged-converters
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_staged_converters.py
+      )
+      set_tests_properties(vx-staged-converters PROPERTIES TIMEOUT 120)
+    endif()
   endif()
 endif()
 

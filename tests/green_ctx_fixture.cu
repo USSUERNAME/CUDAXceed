@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -218,6 +219,14 @@ int main() {
   int dev_count = 0;
   const cudaError_t cnt_err = cudaGetDeviceCount(&dev_count);
   if (cnt_err != cudaSuccess || dev_count <= 0) {
+    (void)cudaGetLastError();
+    const char* req_gpu = std::getenv("VX_REQUIRE_GPU");
+    if (req_gpu != nullptr && req_gpu[0] != '\0' && std::atoi(req_gpu) != 0) {
+      std::fprintf(stderr,
+                   "FAIL: green_ctx_fixture requires a CUDA device (VX_REQUIRE_GPU=1, err=%d, dev_count=%d)\n",
+                   static_cast<int>(cnt_err), dev_count);
+      return 1;
+    }
     std::puts("green_ctx_fixture: no CUDA device detected; host checks passed (SKIP GPU checks)");
     return 0;
   }
