@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.2.0 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.2.1 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
   - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
@@ -7,7 +7,7 @@ Exports specialized repositories directly from the unified CUDAXceed source tree
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.2.0 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.2.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -871,6 +871,8 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
     pack_defs = [f'CX_ARCH_PACK_NAME="{",".join(packs)}"']
     for p in packs:
         pack_defs.append(f"CX_ARCH_PACK_{p.upper()}=1")
+    if any(p in ("ampere", "ada", "hopper", "blackwell") for p in packs):
+        pack_defs.append("CX_ARCH_HAS_SM80_PLUS=1")
     pack_defs_str = " ".join(pack_defs)
 
     if spec.slug == "voltaxceed-dense":
@@ -1852,7 +1854,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.2.0 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.2.1 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,
