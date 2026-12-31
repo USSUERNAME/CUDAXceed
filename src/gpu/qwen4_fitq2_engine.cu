@@ -820,6 +820,8 @@ struct Qwen4Fitq2Engine::Impl {
       L.moe_meta.a8_block_size = f2.a8_block_size().value_or(0);
       L.moe_meta.shared_gu_rot_in = true;
       L.moe_meta.gu_rot_in = -1;
+      L.moe_meta.all_down_rot_in_1_or_128 = true;
+      L.moe_meta.max_down_rot_in = 1;
       const std::string ep = "layers." + std::to_string(l) + ".mlp.experts.";
       for (int e = 0; e < hp.n_expert; ++e) {
         const std::string eb = ep + std::to_string(e) + ".";
@@ -884,6 +886,8 @@ struct Qwen4Fitq2Engine::Impl {
         }
         if (gmd.rot_out > 1) L.moe_meta.any_gu_rot_out = true;
         if (dmd.rot_out > 1) L.moe_meta.any_down_rot_out = true;
+        if (dmd.rot_in > 1 && dmd.rot_in != 128) L.moe_meta.all_down_rot_in_1_or_128 = false;
+        L.moe_meta.max_down_rot_in = std::max(L.moe_meta.max_down_rot_in, dmd.rot_in);
 
         used_exp_bytes += need;
         ++vram_experts;
@@ -918,6 +922,75 @@ struct Qwen4Fitq2Engine::Impl {
     scratch.release();
     for (void* p : dev_allocs) cudaFree(p);
     if (stream) cudaStreamDestroy(stream);
+  }
+
+  static bool can_share_a8(const Fitq2MatDesc& a, const Fitq2MatDesc& b, bool use_a8) {
+    return use_a8 &&
+           a.kind != StorageKind::Exact && b.kind != StorageKind::Exact &&
+           a.rot_in > 1 && a.rot_in == b.rot_in &&
+           a.d_sig_in == b.d_sig_in &&
+           a.a8_block_size == b.a8_block_size &&
+           a.K == b.K;
+  }
+
+  void run_linear_pair_shared_a8(const Fitq2MatDesc& m0, float* y0, const char* tag0,
+                                 const Fitq2MatDesc& m1, float* y1, const char* tag1,
+                                 const float* d_x, int M, bool use_a8) {
+    if (can_share_a8(m0, m1, use_a8)) {
+      const int b_a8 = static_cast<int>(effective_a8_block_size(m0.K, m0.a8_block_size));
+      const int max_dim = std::max(m0.K, std::max(m0.N, m1.N));
+      check_cuda(scratch.ensure_linear(M, max_dim, b_a8), "shared_a8.ensure");
+      check_cuda(launch_fitq2_rot_quant_a8_f32(
+                     d_x, M, m0.K, m0.d_sig_in, m0.rot_in, b_a8,
+                     scratch.d_a8, scratch.d_scale, scratch.d_sum_a, scratch.d_rot_tmp, stream),
+                 "shared_a8.quant");
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m0, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y0, scratch, false, stream),
+                 tag0);
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m1, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y1, scratch, false, stream),
+                 tag1);
+      return;
+    }
+    check_cuda(launch_fitq2_linear_f32(m0, d_x, M, y0, scratch, use_a8, false, false, stream), tag0);
+    check_cuda(launch_fitq2_linear_f32(m1, d_x, M, y1, scratch, use_a8, false, false, stream), tag1);
+  }
+
+  void run_linear_triple_shared_a8(const Fitq2MatDesc& m0, float* y0, const char* tag0,
+                                   const Fitq2MatDesc& m1, float* y1, const char* tag1,
+                                   const Fitq2MatDesc& m2, float* y2, const char* tag2,
+                                   const float* d_x, int M, bool use_a8) {
+    const bool m01 = can_share_a8(m0, m1, use_a8);
+    const bool m02 = can_share_a8(m0, m2, use_a8);
+    if (m01 || m02) {
+      const int b_a8 = static_cast<int>(effective_a8_block_size(m0.K, m0.a8_block_size));
+      int max_dim = std::max(m0.K, m0.N);
+      if (m01) max_dim = std::max(max_dim, m1.N);
+      if (m02) max_dim = std::max(max_dim, m2.N);
+      check_cuda(scratch.ensure_linear(M, max_dim, b_a8), "shared_a8_3.ensure");
+      check_cuda(launch_fitq2_rot_quant_a8_f32(
+                     d_x, M, m0.K, m0.d_sig_in, m0.rot_in, b_a8,
+                     scratch.d_a8, scratch.d_scale, scratch.d_sum_a, scratch.d_rot_tmp, stream),
+                 "shared_a8_3.quant");
+      check_cuda(launch_fitq2_linear_prequant_a8(
+                     m0, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y0, scratch, false, stream),
+                 tag0);
+      if (m01) {
+        check_cuda(launch_fitq2_linear_prequant_a8(
+                       m1, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y1, scratch, false, stream),
+                   tag1);
+      }
+      if (m02) {
+        check_cuda(launch_fitq2_linear_prequant_a8(
+                       m2, scratch.d_a8, scratch.d_scale, scratch.d_sum_a, M, b_a8, y2, scratch, false, stream),
+                   tag2);
+      }
+      if (!m01) check_cuda(launch_fitq2_linear_f32(m1, d_x, M, y1, scratch, use_a8, false, false, stream), tag1);
+      if (!m02) check_cuda(launch_fitq2_linear_f32(m2, d_x, M, y2, scratch, use_a8, false, false, stream), tag2);
+      return;
+    }
+    check_cuda(launch_fitq2_linear_f32(m0, d_x, M, y0, scratch, use_a8, false, false, stream), tag0);
+    run_linear_pair_shared_a8(m1, y1, tag1, m2, y2, tag2, d_x, M, use_a8);
   }
 
   void run_hc_mix(const HcDev& hc) {
@@ -995,8 +1068,7 @@ struct Qwen4Fitq2Engine::Impl {
         check_cuda(cudaMalloc(&d_ple_in, h_ple_emb.size() * sizeof(float)), "ple.malloc");
         check_cuda(cudaMemcpyAsync(d_ple_in, h_ple_emb.data(), h_ple_emb.size() * sizeof(float),
                                    cudaMemcpyHostToDevice, stream), "ple.h2d");
-        check_cuda(launch_fitq2_linear_f32(L.ple_key, d_ple_in, 1, d_hc_mw, scratch, use_a8, false, false, stream), "ple.key");
-        check_cuda(launch_fitq2_linear_f32(L.ple_value, d_ple_in, 1, d_mixed, scratch, use_a8, false, false, stream), "ple.val");
+        run_linear_pair_shared_a8(L.ple_key, d_hc_mw, "ple.key", L.ple_value, d_mixed, "ple.val", d_ple_in, 1, use_a8);
         std::vector<float> h_key(static_cast<size_t>(HCH)), h_val(static_cast<size_t>(H)), h_hyp(static_cast<size_t>(HCH));
         check_cuda(cudaMemcpyAsync(h_key.data(), d_hc_mw, h_key.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "ple.d2h_k");
         check_cuda(cudaMemcpyAsync(h_val.data(), d_mixed, h_val.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "ple.d2h_v");
@@ -1059,8 +1131,7 @@ struct Qwen4Fitq2Engine::Impl {
       // ---- Mixer block (GDN or QSA) ----
       run_hc_mix(L.hc_attn);
       if (L.kind == model::LayerKind::GDN) {
-        check_cuda(launch_fitq2_linear_f32(L.gdn_qkv, d_mixed, 1, d_qkv, scratch, use_a8, false, false, stream), "gdn.qkv");
-        check_cuda(launch_fitq2_linear_f32(L.gdn_z, d_mixed, 1, d_z, scratch, use_a8, false, false, stream), "gdn.z");
+        run_linear_pair_shared_a8(L.gdn_qkv, d_qkv, "gdn.qkv", L.gdn_z, d_z, "gdn.z", d_mixed, 1, use_a8);
         check_cuda(launch_fitq2_linear_f32(L.gdn_a, d_mixed, 1, d_a, scratch, false, false, false, stream), "gdn.a");
         check_cuda(launch_fitq2_linear_f32(L.gdn_b, d_mixed, 1, d_b, scratch, false, false, false, stream), "gdn.b");
         k_q4f2_gdn_conv_step<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
@@ -1070,9 +1141,8 @@ struct Qwen4Fitq2Engine::Impl {
             sl.d_gdn_S[static_cast<size_t>(l)], d_o, k_heads, v_heads, kd, vd, eps);
         check_cuda(launch_fitq2_linear_f32(L.gdn_out, d_o, 1, d_y, scratch, use_a8, false, false, stream), "gdn.out");
       } else {
-        check_cuda(launch_fitq2_linear_f32(L.q_proj, d_mixed, 1, d_qg, scratch, use_a8, false, false, stream), "qsa.q");
-        check_cuda(launch_fitq2_linear_f32(L.k_proj, d_mixed, 1, d_k, scratch, use_a8, false, false, stream), "qsa.k");
-        check_cuda(launch_fitq2_linear_f32(L.v_proj, d_mixed, 1, d_v, scratch, use_a8, false, false, stream), "qsa.v");
+        run_linear_triple_shared_a8(
+            L.q_proj, d_qg, "qsa.q", L.k_proj, d_k, "qsa.k", L.v_proj, d_v, "qsa.v", d_mixed, 1, use_a8);
         k_q4f2_qsa_prep_q<<<q_heads, 256, 0, stream>>>(
             d_qg, L.d_q_norm, d_inv_freq, d_q, d_gate, q_heads, hd, rot_dim, sl.pos, eps);
         float* k_pos = sl.d_k_cache[static_cast<size_t>(l)] + static_cast<size_t>(sl.pos) * kv_heads * hd;
@@ -1093,9 +1163,8 @@ struct Qwen4Fitq2Engine::Impl {
       k_q4f2_router_topk<<<1, 256, 0, stream>>>(
           d_router_logits, 1, hp.n_expert, hp.n_expert_used, d_topk_ids, d_topk_weights);
 
-      // Shared expert
-      check_cuda(launch_fitq2_linear_f32(L.sh_gate, d_mixed, 1, d_sh_g, scratch, use_a8, false, false, stream), "sh.gate");
-      check_cuda(launch_fitq2_linear_f32(L.sh_up, d_mixed, 1, d_sh_u, scratch, use_a8, false, false, stream), "sh.up");
+      // Shared expert (reuses single rot_in + A8 quantization across sh_gate & sh_up when signatures match)
+      run_linear_pair_shared_a8(L.sh_gate, d_sh_g, "sh.gate", L.sh_up, d_sh_u, "sh.up", d_mixed, 1, use_a8);
       k_q4f2_swiglu_mul<<<(hp.shared_ff + 255) / 256, 256, 0, stream>>>(d_sh_g, d_sh_u, d_sh_mid, static_cast<size_t>(hp.shared_ff));
       check_cuda(launch_fitq2_linear_f32(L.sh_down, d_sh_mid, 1, d_sh_out, scratch, use_a8, false, false, stream), "sh.down");
       check_cuda(launch_fitq2_linear_f32(L.sh_expert_gate, d_mixed, 1, d_sh_gate_logit, scratch, false, false, false, stream), "sh.egate");

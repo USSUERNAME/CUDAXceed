@@ -6,6 +6,61 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.1.3] - 2026-12-31 — Multi-Arch Dedicated Quantization Roofline (`VXQ` / `ATXQ` / `TXQ` / `HXQ` / `XQ-KV v2` / `FITQ 2.0 MoE`) across Volta, Ampere & Hopper (`sm_70` / `sm_86` / `sm_90a`)
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.1.3.md](docs/RELEASE_NOTES_v1.1.3.md)** ([한국어](docs/RELEASE_NOTES_v1.1.3.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.1.3.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.1.3.ja.md))
+
+### English
+
+- **Hopper `sm_90a` 4-Stage TMA 2D+1D `HXQ WGMMA` & High-SM Occupancy (`hxq_wgmma_sm90.cuh`, `gpu_fitq_sm86.cuh`)**:
+  - Replaced `5.24M` serialized global `LDG` scale loads inside the K-loop with 4-stage TMA 1D SMEM scales (`0` global `LDG`s / `0` branches in K-loop; TC active `6.75% → 37.22%`, peak `~680 TOPS`), added 4-stage `128×256` 2× A-reuse super-kernel with `TXQ` `CONST_B_SCALE=true` fast path, raised `kFitqLmArgmaxMaxChunks` (`256 → 1024`) and Hopper 2-pass crossover (`M >= 32 → M >= 128`), and added 132-SM `M=1` Split-K / `M=33..64` L2-resident tile defaults.
+  - Verified `1× H100 80GB HBM3` (`Qwen3-8B`, INT8 KV, `T=0.0`, `lossless=yes`): `VXQ_T2` `M=1` `308.3/347.6 → 381.2/408.5 tok/s` (`~5K` TTFT `783.6 → 208.3 ms`, `3.76×`; `C=64` pure_dec `2,237.3 → 5,597.6 tok/s`, `2.50×`), `ATXQ_T2` `M=1` `259.4/286.9 → 353.0/374.1 tok/s` (`~5K` TTFT `785.1 → 209.1 ms`, `3.75×`; `C=64` pure_dec `1,636.0 → 6,137.5 tok/s`, `3.75×`), `TXQ_T2` `M=1` `241.8/267.2 → 297.4/312.8 tok/s` (`~5K` TTFT `791.8 → 216.1 ms`, `3.66×`; `C=64` pure_dec `1,054.3 → 5,893.3 tok/s`, `5.59×`).
+- **`XQ-KV v2` Batched Tensor-Core Prefill & Deterministic Multi-CTA Means (`gpu_xq_kv_v2.cuh`, `hybrid_engine.cu`, `tp2_engine.cu`)**:
+  - Added 8-CTA/head deterministic FP32 `head_means_fast`, Stage-0 causal Tensor-Core batched prefill, CUDA Graph length-bucket hashing, Short-KV guard, and `sm_80+` 1-launch batched decompress + `k_flash_batch_prefill_m16n8k16_d128_sm86` (`7,056 → 72` launches on `C=64`, `23.3×`).
+  - Verified (`Qwen3-8B VXQ_T2 + --kv-xq3`, `T=0.0`, `lossless=yes`): H100 `C=64` pure_dec `1,223.5 → 4,955.0 tok/s` (`4.05×`), `C=16 ~2.5K` PF `wall 6,436.5 / TTFT 362.7 → 1,579.9 / 79.2 ms` (`4.07× / 4.58×`); V100 `C=16` KO `635.27 → 774.36 tok/s` (+21.9%) & `C=16 ~2.5K` PF TTFT `4,335 → 828.3 ms` (`5.23×`); RTX 3060 `C=16` EN `458.17 → 628.83 / 750.48 tok/s` (+37.2%).
+- **`FITQ 2.0 MoE & Dense` + `XQ v4.0` Multi-Arch Roofline (`gpu_fitq2_moe.cu`, `gpu_fitq2.cu`, `gpu_xq_v22.cuh`, `ada_*.cuh`, `turingq_imma4_sm75.cuh`, `ds41`/`qwen4`)**:
+  - Added `M=1` 2-stage register prefetch, `sm_75`/`sm_80+` 2-stage `cp.async` IMMA, Volta `sm_70` `HMMA.884` Grouped MoE & `ATXQ`, `32 MiB` L2-Strip prefill, Hopper `sm_90a` 3-WG `128×256` WGMMA (`M >= 128`), `M=4..32` 4-warp Split-K, sparse `M=16` MoE gating, tight `gu_grid_y`/`dn_grid_y` CTA caps, shared Block-128 A8 quantization in `ds41`/`qwen4`, Ada `sm_89` Block-128 FP8 prefill, and `0 B` local spills across 6 archs (`sm_70..sm_90a`).
+  - Verified `VX_FITQ2_MOE_BENCH=1` (`0 failure(s)`): H100 `MoE M=16/256` `+26.9% / +20.0%` (`667.4 / 546.5 GB/s`), `Dense fq3/fq4` `M=16` `3.19× / 3.05×`, `M=256` `1.78× / 1.77×` (`156.2 / 153.0 TOPS`); V100 `MoE M=1/16/256` `+33.8% / +25.5% / +83.7%`, `Dense fq3 M=256` `+30.8%`; RTX 3060 `MoE M=1/16/256` `+48–69% / +78.4% / +57.1%`, `Dense fq3 M=1/256` `2.83× / 2.33×`; `VXQ_T2 C=16` RTX 3060 `+43.7%` (`721.00 / 869.86 tok/s`) & `ATXQ_T2 C=16` V100 `+37.3% / +46.4%` (`796.20 / 967.60 tok/s`).
+
+### 한국어
+
+- **Hopper `sm_90a` 4-Stage TMA 2D+1D `HXQ WGMMA` 및 고SM 점유율 (`hxq_wgmma_sm90.cuh`, `gpu_fitq_sm86.cuh`)**:
+  - K-루프 내 직렬 글로벌 스케일 `LDG` 524만 회를 4-stage TMA 1D SMEM 스케일로 대체(K-루프 글로벌 `LDG 0회`·분기 `0개`, TC 활성률 `6.75% → 37.22%`, 최대 `~680 TOPS`), `TXQ` `CONST_B_SCALE=true` 고속 경로가 내장된 4-stage `128×256` 2× A-재사용 슈퍼커널 추가, `kFitqLmArgmaxMaxChunks` (`256 → 1024`) 및 Hopper 2-pass 교차점 (`M >= 32 → M >= 128`) 상향, 132-SM `M=1` Split-K 및 `M=33..64` L2 상주 타일 기본값을 적용했습니다.
+  - `1× H100 80GB HBM3` (`Qwen3-8B`, INT8 KV, `T=0.0`, `lossless=yes`) 실측: `VXQ_T2` `M=1` `308.3/347.6 → 381.2/408.5 tok/s` (`~5K` TTFT `783.6 → 208.3 ms`, `3.76×`; `C=64` pure_dec `2,237.3 → 5,597.6 tok/s`, `2.50×`), `ATXQ_T2` `M=1` `259.4/286.9 → 353.0/374.1 tok/s` (`~5K` TTFT `785.1 → 209.1 ms`, `3.75×`; `C=64` pure_dec `1,636.0 → 6,137.5 tok/s`, `3.75×`), `TXQ_T2` `M=1` `241.8/267.2 → 297.4/312.8 tok/s` (`~5K` TTFT `791.8 → 216.1 ms`, `3.66×`; `C=64` pure_dec `1,054.3 → 5,893.3 tok/s`, `5.59×`).
+- **`XQ-KV v2` 배치 Tensor-Core 프리필 및 결정론적 멀티-CTA 평균 (`gpu_xq_kv_v2.cuh`, `hybrid_engine.cu`, `tp2_engine.cu`)**:
+  - 8-CTA/head 결정론적 FP32 `head_means_fast`, Stage-0 인과 Tensor-Core 배치 프리필, CUDA Graph 길이 버킷 해싱, Short-KV 가드 및 `sm_80+` 1-launch 배치 압축해제 + `k_flash_batch_prefill_m16n8k16_d128_sm86` (`C=64` `7,056 → 72` 런치, `23.3×`)를 도입했습니다.
+  - 실측(`Qwen3-8B VXQ_T2 + --kv-xq3`, `T=0.0`, `lossless=yes`): H100 `C=64` pure_dec `1,223.5 → 4,955.0 tok/s` (`4.05×`), `C=16 ~2.5K` PF `wall 6,436.5 / TTFT 362.7 → 1,579.9 / 79.2 ms` (`4.07× / 4.58×`); V100 `C=16` KO `635.27 → 774.36 tok/s` (+21.9%) 및 `C=16 ~2.5K` PF TTFT `4,335 → 828.3 ms` (`5.23×`); RTX 3060 `C=16` EN `458.17 → 628.83 / 750.48 tok/s` (+37.2%).
+- **`FITQ 2.0 MoE & Dense` + `XQ v4.0` 멀티-아키텍처 루프라인 (`gpu_fitq2_moe.cu`, `gpu_fitq2.cu`, `gpu_xq_v22.cuh`, `ada_*.cuh`, `turingq_imma4_sm75.cuh`, `ds41`/`qwen4`)**:
+  - `M=1` 2-stage 레지스터 프리페치, `sm_75`/`sm_80+` 2-stage `cp.async` IMMA, Volta `sm_70` `HMMA.884` Grouped MoE 및 `ATXQ`, `32 MiB` L2-Strip 프리필, Hopper `sm_90a` 3-WG `128×256` WGMMA (`M >= 128`), `M=4..32` 4-warp Split-K, 희소 `M=16` MoE 게이팅, 타이트 `gu_grid_y`/`dn_grid_y` CTA 상한, `ds41`/`qwen4` 공유 Block-128 A8 양자화, Ada `sm_89` Block-128 FP8 프리필 및 6-아키텍처(`sm_70..sm_90a`) `0 B` 로컬 스필을 달성했습니다.
+  - `VX_FITQ2_MOE_BENCH=1` 실측(`0 failure(s)`): H100 `MoE M=16/256` `+26.9% / +20.0%` (`667.4 / 546.5 GB/s`), `Dense fq3/fq4` `M=16` `3.19× / 3.05×`, `M=256` `1.78× / 1.77×` (`156.2 / 153.0 TOPS`); V100 `MoE M=1/16/256` `+33.8% / +25.5% / +83.7%`, `Dense fq3 M=256` `+30.8%`; RTX 3060 `MoE M=1/16/256` `+48–69% / +78.4% / +57.1%`, `Dense fq3 M=1/256` `2.83× / 2.33×`; `VXQ_T2 C=16` RTX 3060 `+43.7%` (`721.00 / 869.86 tok/s`) 및 `ATXQ_T2 C=16` V100 `+37.3% / +46.4%` (`796.20 / 967.60 tok/s`).
+
+### 简体中文
+
+- **Hopper `sm_90a` 4 级 TMA 2D+1D `HXQ WGMMA` 与高 SM 占用率（`hxq_wgmma_sm90.cuh`、`gpu_fitq_sm86.cuh`）**：
+  - 将 K 循环内 524 万次串行全局缩放 `LDG` 替换为 4 级 TMA 1D SMEM 缩放（K 循环 `0` 全局 `LDG`、`0` 分支，TC 活跃率 `6.75% → 37.22%`，峰值约 `680 TOPS`），新增带 `TXQ` `CONST_B_SCALE=true` 快速路径的 4 级 `128×256` 2× A 复用超级内核，提升 `kFitqLmArgmaxMaxChunks`（`256 → 1024`）及 Hopper 2-pass 切换点（`M >= 32 → M >= 128`），并加入 132-SM `M=1` Split-K 与 `M=33..64` L2 驻留分块默认配置。
+  - `1× H100 80GB HBM3`（`Qwen3-8B`，INT8 KV，`T=0.0`，`lossless=yes`）实测：`VXQ_T2` `M=1` `308.3/347.6 → 381.2/408.5 tok/s`（`~5K` TTFT `783.6 → 208.3 ms`，`3.76×`；`C=64` pure_dec `2,237.3 → 5,597.6 tok/s`，`2.50×`），`ATXQ_T2` `M=1` `259.4/286.9 → 353.0/374.1 tok/s`（`~5K` TTFT `785.1 → 209.1 ms`，`3.75×`；`C=64` pure_dec `1,636.0 → 6,137.5 tok/s`，`3.75×`），`TXQ_T2` `M=1` `241.8/267.2 → 297.4/312.8 tok/s`（`~5K` TTFT `791.8 → 216.1 ms`，`3.66×`；`C=64` pure_dec `1,054.3 → 5,893.3 tok/s`，`5.59×`）。
+- **`XQ-KV v2` 批处理 Tensor-Core 预填充与确定性多 CTA 均值（`gpu_xq_kv_v2.cuh`、`hybrid_engine.cu`、`tp2_engine.cu`）**：
+  - 新增 8-CTA/head 确定性 FP32 `head_means_fast`、Stage-0 因果 Tensor-Core 批处理预填充、CUDA Graph 长度分桶哈希、Short-KV 保护以及 `sm_80+` 单次启动批处理解压 + `k_flash_batch_prefill_m16n8k16_d128_sm86`（`C=64` 启动次数 `7,056 → 72`，`23.3×`）。
+  - 实测（`Qwen3-8B VXQ_T2 + --kv-xq3`，`T=0.0`，`lossless=yes`）：H100 `C=64` pure_dec `1,223.5 → 4,955.0 tok/s`（`4.05×`），`C=16 ~2.5K` PF `wall 6,436.5 / TTFT 362.7 → 1,579.9 / 79.2 ms`（`4.07× / 4.58×`）；V100 `C=16` KO `635.27 → 774.36 tok/s`（+21.9%）与 `C=16 ~2.5K` PF TTFT `4,335 → 828.3 ms`（`5.23×`）；RTX 3060 `C=16` EN `458.17 → 628.83 / 750.48 tok/s`（+37.2%）。
+- **`FITQ 2.0 MoE & Dense` + `XQ v4.0` 多架构屋顶线优化（`gpu_fitq2_moe.cu`、`gpu_fitq2.cu`、`gpu_xq_v22.cuh`、`ada_*.cuh`、`turingq_imma4_sm75.cuh`、`ds41`/`qwen4`）**：
+  - 引入 `M=1` 2 级寄存器预取、`sm_75`/`sm_80+` 2 级 `cp.async` IMMA、Volta `sm_70` `HMMA.884` 分组 MoE 与 `ATXQ`、`32 MiB` L2-Strip 预填充、Hopper `sm_90a` 3-WG `128×256` WGMMA（`M >= 128`）、`M=4..32` 4-warp Split-K、稀疏 `M=16` MoE 门控、紧致 `gu_grid_y`/`dn_grid_y` 上限、`ds41`/`qwen4` 共享 Block-128 A8 量化、Ada `sm_89` Block-128 FP8 预填充以及 6 架构（`sm_70..sm_90a`）`0 B` 本地溢出。
+  - `VX_FITQ2_MOE_BENCH=1` 实测（`0 failure(s)`）：H100 `MoE M=16/256` `+26.9% / +20.0%`（`667.4 / 546.5 GB/s`），`Dense fq3/fq4` `M=16` `3.19× / 3.05×`，`M=256` `1.78× / 1.77×`（`156.2 / 153.0 TOPS`）；V100 `MoE M=1/16/256` `+33.8% / +25.5% / +83.7%`，`Dense fq3 M=256` `+30.8%`；RTX 3060 `MoE M=1/16/256` `+48–69% / +78.4% / +57.1%`，`Dense fq3 M=1/256` `2.83× / 2.33×`；`VXQ_T2 C=16` RTX 3060 `+43.7%`（`721.00 / 869.86 tok/s`）与 `ATXQ_T2 C=16` V100 `+37.3% / +46.4%`（`796.20 / 967.60 tok/s`）。
+
+### 日本語
+
+- **Hopper `sm_90a` 4 段 TMA 2D+1D `HXQ WGMMA` および高 SM 占有率（`hxq_wgmma_sm90.cuh`・`gpu_fitq_sm86.cuh`）**：
+  - K ループ内の 524 万回直列グローバルスケール `LDG` を 4 段 TMA 1D SMEM スケールへ置換（K ループ内グローバル `LDG 0 回`・分岐 `0`、TC 稼働率 `6.75% → 37.22%`、ピーク約 `680 TOPS`）、`TXQ` 向け `CONST_B_SCALE=true` 高速経路付き 4 段 `128×256` 2× A 再利用スーパーカーネルを追加し、`kFitqLmArgmaxMaxChunks`（`256 → 1024`）と Hopper 2-pass 切替点（`M >= 32 → M >= 128`）を引き上げ、132-SM `M=1` Split-K と `M=33..64` L2 常駐タイル既定値を導入しました。
+  - `1× H100 80GB HBM3`（`Qwen3-8B`、INT8 KV、`T=0.0`、`lossless=yes`）実測：`VXQ_T2` `M=1` `308.3/347.6 → 381.2/408.5 tok/s`（`~5K` TTFT `783.6 → 208.3 ms`、`3.76×`、`C=64` pure_dec `2,237.3 → 5,597.6 tok/s`、`2.50×`）、`ATXQ_T2` `M=1` `259.4/286.9 → 353.0/374.1 tok/s`（`~5K` TTFT `785.1 → 209.1 ms`、`3.75×`、`C=64` pure_dec `1,636.0 → 6,137.5 tok/s`、`3.75×`）、`TXQ_T2` `M=1` `241.8/267.2 → 297.4/312.8 tok/s`（`~5K` TTFT `791.8 → 216.1 ms`、`3.66×`、`C=64` pure_dec `1,054.3 → 5,893.3 tok/s`、`5.59×`）。
+- **`XQ-KV v2` バッチ Tensor-Core プリフィルおよび決定論的マルチ CTA 平均（`gpu_xq_kv_v2.cuh`・`hybrid_engine.cu`・`tp2_engine.cu`）**：
+  - 8-CTA/head 決定論的 FP32 `head_means_fast`、Stage-0 因果 Tensor-Core バッチプリフィル、CUDA Graph 長バケットハッシュ、Short-KV ガード、および `sm_80+` 1-launch バッチ展開 + `k_flash_batch_prefill_m16n8k16_d128_sm86`（`C=64` ランチ数 `7,056 → 72`、`23.3×`）を追加しました。
+  - 実測（`Qwen3-8B VXQ_T2 + --kv-xq3`、`T=0.0`、`lossless=yes`）：H100 `C=64` pure_dec `1,223.5 → 4,955.0 tok/s`（`4.05×`）、`C=16 ~2.5K` PF `wall 6,436.5 / TTFT 362.7 → 1,579.9 / 79.2 ms`（`4.07× / 4.58×`）、V100 `C=16` KO `635.27 → 774.36 tok/s`（+21.9%）および `C=16 ~2.5K` PF TTFT `4,335 → 828.3 ms`（`5.23×`）、RTX 3060 `C=16` EN `458.17 → 628.83 / 750.48 tok/s`（+37.2%）。
+- **`FITQ 2.0 MoE & Dense` + `XQ v4.0` マルチアーキテクチャ・ルーフライン（`gpu_fitq2_moe.cu`・`gpu_fitq2.cu`・`gpu_xq_v22.cuh`・`ada_*.cuh`・`turingq_imma4_sm75.cuh`・`ds41`/`qwen4`）**：
+  - `M=1` 2 段レジスタプリフェッチ、`sm_75`/`sm_80+` 2 段 `cp.async` IMMA、Volta `sm_70` `HMMA.884` グループ化 MoE および `ATXQ`、`32 MiB` L2-Strip プリフィル、Hopper `sm_90a` 3-WG `128×256` WGMMA（`M >= 128`）、`M=4..32` 4-warp Split-K、疎な `M=16` MoE ゲーティング、厳密な `gu_grid_y`/`dn_grid_y` CTA 上限、`ds41`/`qwen4` 共有 Block-128 A8 量子化、Ada `sm_89` Block-128 FP8 プリフィルおよび 6 アーキテクチャ（`sm_70..sm_90a`）`0 B` ローカルスピルを達成しました。
+  - `VX_FITQ2_MOE_BENCH=1` 実測（`0 failure(s)`）：H100 `MoE M=16/256` `+26.9% / +20.0%`（`667.4 / 546.5 GB/s`）、`Dense fq3/fq4` `M=16` `3.19× / 3.05×`、`M=256` `1.78× / 1.77×`（`156.2 / 153.0 TOPS`）、V100 `MoE M=1/16/256` `+33.8% / +25.5% / +83.7%`、`Dense fq3 M=256` `+30.8%`、RTX 3060 `MoE M=1/16/256` `+48–69% / +78.4% / +57.1%`、`Dense fq3 M=1/256` `2.83× / 2.33×`、`VXQ_T2 C=16` RTX 3060 `+43.7%`（`721.00 / 869.86 tok/s`）および `ATXQ_T2 C=16` V100 `+37.3% / +46.4%`（`796.20 / 967.60 tok/s`）。
+
+---
+
 ## [1.1.2] - 2026-12-30 — Hopper `sm_90a` Qwen3-8B Roofline Saturation, FITQ 2.0 `plain8` Tensor Core Prefill (`#28`), Paged KV Admission Control & 6-Shard CI Hardening
 
 > Full 4-language release notes:
