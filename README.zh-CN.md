@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.1.3.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.1.3-10B981.svg" alt="Version: v1.1.3" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.0.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.2.0-10B981.svg" alt="Version: v1.2.0" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="交互式配置中心" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 在线应用" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.2.0.zh-CN.md](docs/RELEASE_NOTES_v1.2.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.2.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.0.ja.md)** | `v1.2.0` 次版本发布说明：CUDA 12.5+ Green Contexts SM 分区（零 `libcuda` 静态链接，辅助核延迟 `p50 212.0×` / `p95 104.5×` 隔离）、`M=1` `ATXQ`/`VXQ` FFN 单次启动 Persistent Megakernel（`0 B` 溢出）、合入 `VoltaXceed` PR `#77` `CpuLane` 代际缓存（+2 项并发修复）及 6 项实机修复（`CUDAXceed #37`、`VoltaXceed #78–#82`） |
 | **[docs/RELEASE_NOTES_v1.1.3.zh-CN.md](docs/RELEASE_NOTES_v1.1.3.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.3.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.3.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.3.ja.md)** | `v1.1.3` 补丁发布说明：V100·RTX 3060·H100 专用量化格式（`VXQ`/`ATXQ`/`TXQ`/`HXQ WGMMA+TMA`/`XQ-KV v2`/`FITQ 2.0 MoE`）物理屋顶线优化（`C=64` 最高 `6,137.5 tok/s`，`~5K` PF `3.76×`，`XQ-KV v2` `4.05×`–`5.56×`，`FITQ 2.0` `M=16/256` 最高 `3.19×`/`156.2 TOPS`，`0 B` 溢出） |
 | **[docs/RELEASE_NOTES_v1.1.2.zh-CN.md](docs/RELEASE_NOTES_v1.1.2.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.2.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.2.ja.md)** | `v1.1.2` 补丁发布说明：Hopper `sm_90a` `Qwen3-8B-Q8_0` 物理屋顶线饱和（PR `#34`，`C=128` `13,065 tok/s`）、FITQ 2.0 `plain8` Tensor Core 预填充（`#28`）、Paged KV 准入控制、`OpenAIServer` 高并发突发加固及 6 分片 CI 防 OOM 修复 |
 | **[docs/RELEASE_NOTES_v1.1.1.zh-CN.md](docs/RELEASE_NOTES_v1.1.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.1.ja.md)** | `v1.1.1` 补丁发布说明：Hopper `sm_90a` Cycle 11b 与 `2× H200` 全显存 Cycle 2（`MXFP8` `667–701 TFLOPS`）、`DeepSeek-V4.1` 真多槽连续批处理（`M=B` 最高 16 槽）、`XQ v4.0`/`XQ-KV v2`、CUDA 13 自动探测及 `@USSUERNAME` PR（`#21`、`#24`） |

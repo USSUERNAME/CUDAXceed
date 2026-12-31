@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.1.3.ko.md"><img src="https://img.shields.io/badge/Version-v1.1.3-10B981.svg" alt="Version: v1.1.3" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.0.ko.md"><img src="https://img.shields.io/badge/Version-v1.2.0-10B981.svg" alt="Version: v1.2.0" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="인터랙티브 셋업 허브" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 웹 앱" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가
 
 | 문서 | 내용 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.2.0.ko.md](docs/RELEASE_NOTES_v1.2.0.ko.md)** · **[English](docs/RELEASE_NOTES_v1.2.0.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.0.ja.md)** | `v1.2.0` 마이너 릴리즈 노트: CUDA 12.5+ Green Contexts SM 파티셔닝(`libcuda` 정적 링크 0건, 보조 커널 지연 `p50 212.0×` / `p95 104.5×` 격리), `M=1` `ATXQ`/`VXQ` FFN 단일 런치 Persistent 메가커널(`0 B` 스필), `VoltaXceed` PR `#77` `CpuLane` 세대 캐시 업스트림 통합(+동시성 수정 2건) 및 실기 이슈 6건 수정(`CUDAXceed #37`, `VoltaXceed #78–#82`) |
 | **[docs/RELEASE_NOTES_v1.1.3.ko.md](docs/RELEASE_NOTES_v1.1.3.ko.md)** · **[English](docs/RELEASE_NOTES_v1.1.3.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.3.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.3.ja.md)** | `v1.1.3` 패치 릴리즈 노트: V100·RTX 3060·H100 특화 양자화(`VXQ`/`ATXQ`/`TXQ`/`HXQ WGMMA+TMA`/`XQ-KV v2`/`FITQ 2.0 MoE`) 물리 루프라인 최적화 (`C=64` 최대 `6,137.5 tok/s`, `~5K` PF `3.76×`, `XQ-KV v2` `4.05×`–`5.56×`, `FITQ 2.0` `M=16/256` 최대 `3.19×`/`156.2 TOPS`, `0 B` 스필) |
 | **[docs/RELEASE_NOTES_v1.1.2.ko.md](docs/RELEASE_NOTES_v1.1.2.ko.md)** · **[English](docs/RELEASE_NOTES_v1.1.2.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.2.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.2.ja.md)** | `v1.1.2` 패치 릴리즈 노트: Hopper `sm_90a` `Qwen3-8B-Q8_0` 물리 상한 포화(PR `#34`, `C=128` `13,065 tok/s`), FITQ 2.0 `plain8` Tensor Core 프리필(`#28`), Paged KV 입장 제어, `OpenAIServer` 고동시성 버스트 안정화 및 6-샤드 CI OOM 방지 |
 | **[docs/RELEASE_NOTES_v1.1.1.ko.md](docs/RELEASE_NOTES_v1.1.1.ko.md)** · **[English](docs/RELEASE_NOTES_v1.1.1.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.1.ja.md)** | `v1.1.1` 패치 릴리즈 노트: Hopper `sm_90a` Cycle 11b · `2× H200` 풀-VRAM Cycle 2 (`MXFP8` `667–701 TFLOPS`), `DeepSeek-V4.1` 진짜 멀티슬롯 연속 배칭 (`M=B` 최대 16슬롯), `XQ v4.0`/`XQ-KV v2`, CUDA 13 자동 프로브 및 `@USSUERNAME` PR (`#21`, `#24`) |
