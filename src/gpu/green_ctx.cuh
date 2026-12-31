@@ -1,20 +1,21 @@
 #pragma once
 // SPDX-License-Identifier: MIT
 // src/gpu/green_ctx.cuh
-// Clean-room zero-`libcuda.so` / zero-`<cuda.h>` CUDA 12.4+ Green Contexts SM partitioning RAII wrapper.
+// Clean-room zero-`libcuda.so` / zero-`<cuda.h>` CUDA 12.5+ Green Contexts SM partitioning RAII wrapper.
 //
-// Resolves official NVIDIA CUDA 12.4+ Green Context Driver API entry points dynamically at runtime via
-// `cudaGetDriverEntryPointByVersion` (with dynamic fallback to `nvcuda.dll` / `libcuda.so.1`), working
-// identically on portable glibc 2.35 Linux and Windows MSVC without linking `libcuda.so` or `cuda.lib`.
+// Resolves official NVIDIA CUDA 12.5+ Green Context Driver API entry points (`cuGreenCtxStreamCreate`
+// was introduced in CUDA 12.5 / 12050) dynamically at runtime via `cudaGetDriverEntryPointByVersion`
+// (with dynamic fallback to `nvcuda.dll` / `libcuda.so.1`), working identically on portable glibc 2.35
+// Linux and Windows MSVC without linking `libcuda.so` or `cuda.lib`.
 //
-// Architecture SM partition guidelines (official NVIDIA CUDA 12.4+ Driver API documentation):
+// Architecture SM partition guidelines (official NVIDIA CUDA 12.5+ Driver API documentation):
 //   - sm_6x (Pascal):          min 1 SM, alignment 1
 //   - sm_7x (Volta / Turing):  min 2 SMs, alignment 2
 //   - sm_8x (Ampere / Ada):    min 4 SMs, alignment 2
 //   - sm_90+ (Hopper / BW):    min 8 SMs, alignment 8
 //
 // Always fails safe with zero CUDA errors to standard `cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)`
-// whenever `VX_GREEN_CTX=0`, driver < 12.4, SM count is too small, or any Driver API call returns non-zero.
+// whenever `VX_GREEN_CTX=0`, driver < 12.5, SM count is too small, or any Driver API call returns non-zero.
 // Zero global static CUDA handles or destructors (strictly compliant with `vx-no-global-cuda-static`).
 
 #include <algorithm>
@@ -169,7 +170,7 @@ inline constexpr GreenCtxPlan plan_green_ctx_sm_split(int total_sms, int cc_majo
 }
 
 // =================================================================================================
-// 2. Exact CUDA 12.4+ Driver API ABI Mirror (Zero `<cuda.h>` & Zero `libcuda.so` Dependency)
+// 2. Exact CUDA 12.5+ Driver API ABI Mirror (Zero `<cuda.h>` & Zero `libcuda.so` Dependency)
 // =================================================================================================
 
 using CuResult = int;
@@ -294,9 +295,9 @@ inline void* lookup_driver_symbol(void*& lazy_lib, const char* api_name,
   {
     void* raw = nullptr;
     cudaDriverEntryPointQueryResult st = cudaDriverEntryPointSymbolNotFound;
-    // CUDA 12.4 (12040) introduced Green Contexts; request >= 12.4 ABI cleanly via runtime shim.
+    // `cuGreenCtxStreamCreate` was introduced in CUDA 12.5 (12050); request 12.5 ABI via runtime shim.
     const cudaError_t err = cudaGetDriverEntryPointByVersion(
-        api_name, &raw, 12040u, cudaEnableDefault, &st);
+        api_name, &raw, 12050u, cudaEnableDefault, &st);
     if (err == cudaSuccess && st == cudaDriverEntryPointSuccess && raw != nullptr) {
       return raw;
     }
@@ -415,8 +416,8 @@ class GreenCtxPartition {
     }
 
     if (mode != GreenCtxMode::Off) {
-      if (driver_ver < 12040) {
-        fallback_reason_ = "driver_below_12_4";
+      if (driver_ver < 12050) {
+        fallback_reason_ = "driver_below_12_5";
       } else if (!green_ctx_driver_available()) {
         fallback_reason_ = "driver_symbols_missing";
       } else if (try_init_green_contexts(device_id, cc_major, cc_minor, requested_aux_sms,

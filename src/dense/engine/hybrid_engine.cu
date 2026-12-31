@@ -807,7 +807,7 @@ struct GgufEngineImpl {
   bool need_xq_fp32_fallback = false;
   bool allow_adapair_mode = false;
 
-  // Streams & Events for 3-Way Hardware Overlap (optional CUDA 12.4+ Green Contexts SM partition)
+  // Streams & Events for 3-Way Hardware Overlap (optional CUDA 12.5+ Green Contexts SM partition)
   vx::gpu::GreenCtxPartition green_ctx;
   cudaStream_t compute_stream = nullptr;
   cudaStream_t dma_stream = nullptr;

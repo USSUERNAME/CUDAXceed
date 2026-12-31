@@ -258,8 +258,16 @@ int main() {
   }
   std::puts("[2/4] Fail-safe Off-mode fallback & teardown: PASS");
 
-  if (driver_ver < 12040) {
-    std::puts("green_ctx_fixture: CUDA driver < 12.4; skipping live Green Context split checks");
+  if (driver_ver < 12050) {
+    vx::gpu::GreenCtxPartition fb_part;
+    if (!fb_part.init(dev, vx::gpu::GreenCtxMode::On, 4) || fb_part.active() || !fb_part.initialized()) {
+      std::fprintf(stderr, "FAIL: expected fail-safe standard stream fallback on driver %d.%d\n",
+                   driver_ver / 1000, (driver_ver % 1000) / 10);
+      return 1;
+    }
+    fb_part.destroy();
+    CHECK_CUDA(cudaGetLastError());
+    std::puts("green_ctx_fixture: CUDA driver < 12.5; verified fail-safe fallback and skipping live Green Context split checks");
     return 0;
   }
 

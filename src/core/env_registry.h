@@ -77,7 +77,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_SUFFIX_CROSS_REQ", "1", "spec", "Enable 256K O(1) cross-request shared suffix pool for Suffix Decoding 2.0 (0 restricts to per-request history)."},
     {"VX_POPULARITY", "", "offload", "Override path to expert popularity profile file."},
     {"VX_ASSETS_DIR", "", "runtime", "Override path to relocated assets/ directory."},
-    {"VX_GREEN_CTX", "0", "runtime", "Opt-in CUDA 12.4+ Green Contexts SM partitioning for auxiliary H2D/promotion/overlap streams via zero-libcuda dynamic Driver API (0=off/standard streams, 1=on, auto=enable when supported; automatic fail-safe fallback)."},
+    {"VX_GREEN_CTX", "0", "runtime", "Opt-in CUDA 12.5+ Green Contexts SM partitioning for auxiliary H2D/promotion/overlap streams via zero-libcuda dynamic Driver API (0=off/standard streams, 1=on, auto=enable when supported; automatic fail-safe fallback)."},
     {"VX_GREEN_CTX_AUX_SMS", "0", "runtime", "Optional SM count reserved for the auxiliary Green Context partition when VX_GREEN_CTX is enabled (0=architecture minimum quantum: 2 on sm_7x, 4 on sm_8x, 8 on sm_90+; rounded up to arch alignment)."},
     {"VX_PERSISTENT_DECODE", "auto", "dense", "SM-level single-launch persistent megakernel for VRAM-resident M=1 ATXQ/VXQ FFN decode (auto=enabled on sm_80+ for compact <=T3.0 tiers, 1=force all tiers, det=deterministic bit-exact down, 0=legacy multi-kernel; honors VX_MODE reproducible/exact and Green Context SM partition)."},
     {"VX_DFLASH2_MODEL", "", "dmtp", "Auxiliary DFlash2/DMTP model directory or .safetensors path."},

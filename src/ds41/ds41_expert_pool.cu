@@ -40,7 +40,7 @@ namespace {
 
 std::atomic<int> g_runtime_tail_skip{-1};
 
-// Per-GpuExpertPool optional CUDA 12.4+ Green Context auxiliary stream owner (opt-in via VX_GREEN_CTX=1).
+// Per-GpuExpertPool optional CUDA 12.5+ Green Context auxiliary stream owner (opt-in via VX_GREEN_CTX=1|auto).
 // Keyed by `const GpuExpertPool*` so multi-GPU / multi-pool instances stay completely isolated and every
 // entry is deterministically destroyed and erased inside `GpuExpertPool::shutdown()` (zero exit-time CUDA state).
 struct PoolGreenCtxState {

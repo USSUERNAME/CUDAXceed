@@ -525,7 +525,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_GREEN_CTX`** | `0` | Opt-in CUDA 12.4+ Green Contexts SM partitioning for auxiliary H2D/promotion/overlap streams via zero-`libcuda` dynamic Driver API (`0`=off, `1`=on, `auto`=enable when supported; fail-safe fallback). |
+| **`VX_GREEN_CTX`** | `0` | Opt-in CUDA 12.5+ Green Contexts SM partitioning for auxiliary H2D/promotion/overlap streams via zero-`libcuda` dynamic Driver API (`0`=off, `1`=on, `auto`=enable when supported; fail-safe fallback). |
 | **`VX_GREEN_CTX_AUX_SMS`** | `0` | Optional SM count reserved for the auxiliary Green Context partition when `VX_GREEN_CTX` is enabled (`0`=arch minimum quantum: `2` on `sm_7x`, `4` on `sm_8x`, `8` on `sm_90+`). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
