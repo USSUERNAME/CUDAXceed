@@ -1162,7 +1162,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;
               const int first_draft_pos = static_cast<int>(prompt_span.size());
-              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
+              if ((aligned > best_df_shared || (aligned == best_df_shared && j == chosen_sid)) &&
+                  dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
                 best_df_shared = aligned;
                 best_donor = j;
               }

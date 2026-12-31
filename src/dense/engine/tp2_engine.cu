@@ -1430,6 +1430,7 @@ struct Tp2LayerKvCommitDesc {
   int kv_dim = 0;
   int n_head_kv = 0;
   int swa_ring_cap = 0;
+  int kv_cap_tokens = 0;
   int is_sliding = 0;
   int xq_code_bytes = 0;
 };
@@ -1439,6 +1440,7 @@ struct Tp2TreeCommitPlan32 {
   int32_t src_glob[kMaxSpecWindow];
   int32_t dst_glob[kMaxSpecWindow];
   int seq_base = 0;
+  int swa_slot_id = 0;
 };
 
 struct Tp2LoraGpuPair {
@@ -1475,6 +1477,8 @@ static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   const int l = static_cast<int>(blockIdx.y);
   const Tp2LayerKvCommitDesc d = layers[l];
+  const size_t swa_base =
+      d.is_sliding ? (static_cast<size_t>(plan.swa_slot_id) * static_cast<size_t>(d.kv_cap_tokens)) : 0ull;
 
   if constexpr (KV_FMT == kKvFmtXqKv2) {
     uint8_t* kc = static_cast<uint8_t*>(d.d_k);
@@ -1482,20 +1486,24 @@ static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
     const int code_row = d.n_head_kv * d.xq_code_bytes;
     const int qjl_row = d.n_head_kv * 5;
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
+      const size_t src_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>(d.swa_ring_cap + plan.src_swa_node[step]))
+                       : static_cast<size_t>(plan.src_glob[step]);
+      const size_t dst_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>((plan.seq_base + step) % d.swa_ring_cap))
+                       : static_cast<size_t>(plan.dst_glob[step]);
       if (src_slot == dst_slot) continue;
       if (idx < code_row) {
-        kc[static_cast<size_t>(dst_slot) * code_row + idx] = kc[static_cast<size_t>(src_slot) * code_row + idx];
-        vc[static_cast<size_t>(dst_slot) * code_row + idx] = vc[static_cast<size_t>(src_slot) * code_row + idx];
+        kc[dst_slot * code_row + idx] = kc[src_slot * code_row + idx];
+        vc[dst_slot * code_row + idx] = vc[src_slot * code_row + idx];
       }
       if (idx < qjl_row) {
-        d.d_k_qjl5[static_cast<size_t>(dst_slot) * qjl_row + idx] =
-            d.d_k_qjl5[static_cast<size_t>(src_slot) * qjl_row + idx];
+        d.d_k_qjl5[dst_slot * qjl_row + idx] =
+            d.d_k_qjl5[src_slot * qjl_row + idx];
       }
       if (idx < d.n_head_kv) {
-        d.d_v_unit[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-            d.d_v_unit[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+        d.d_v_unit[dst_slot * d.n_head_kv + idx] =
+            d.d_v_unit[src_slot * d.n_head_kv + idx];
       }
     }
   } else if constexpr (KV_FMT == kKvFmtQ4Fwht) {
@@ -1503,48 +1511,60 @@ static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
     uint8_t* kc = static_cast<uint8_t*>(d.d_k);
     uint8_t* vc = static_cast<uint8_t*>(d.d_v);
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
+      const size_t src_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>(d.swa_ring_cap + plan.src_swa_node[step]))
+                       : static_cast<size_t>(plan.src_glob[step]);
+      const size_t dst_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>((plan.seq_base + step) % d.swa_ring_cap))
+                       : static_cast<size_t>(plan.dst_glob[step]);
       if (src_slot == dst_slot) continue;
       if (idx < kv_bytes) {
-        kc[static_cast<size_t>(dst_slot) * kv_bytes + idx] = kc[static_cast<size_t>(src_slot) * kv_bytes + idx];
-        vc[static_cast<size_t>(dst_slot) * kv_bytes + idx] = vc[static_cast<size_t>(src_slot) * kv_bytes + idx];
+        kc[dst_slot * kv_bytes + idx] = kc[src_slot * kv_bytes + idx];
+        vc[dst_slot * kv_bytes + idx] = vc[src_slot * kv_bytes + idx];
       }
       if (idx < d.n_head_kv) {
-        d.d_ks[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-            d.d_ks[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
-        d.d_vs[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-            d.d_vs[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+        d.d_ks[dst_slot * d.n_head_kv + idx] =
+            d.d_ks[src_slot * d.n_head_kv + idx];
+        d.d_vs[dst_slot * d.n_head_kv + idx] =
+            d.d_vs[src_slot * d.n_head_kv + idx];
       }
     }
   } else if constexpr (KV_FMT == kKvFmtInt8) {
     int8_t* kc = static_cast<int8_t*>(d.d_k);
     int8_t* vc = static_cast<int8_t*>(d.d_v);
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
+      const size_t src_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>(d.swa_ring_cap + plan.src_swa_node[step]))
+                       : static_cast<size_t>(plan.src_glob[step]);
+      const size_t dst_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>((plan.seq_base + step) % d.swa_ring_cap))
+                       : static_cast<size_t>(plan.dst_glob[step]);
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
-        kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
-        vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+        kc[dst_slot * d.kv_dim + idx] = kc[src_slot * d.kv_dim + idx];
+        vc[dst_slot * d.kv_dim + idx] = vc[src_slot * d.kv_dim + idx];
       }
       if (idx < d.n_head_kv) {
-        d.d_ks[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-            d.d_ks[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
-        d.d_vs[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-            d.d_vs[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+        d.d_ks[dst_slot * d.n_head_kv + idx] =
+            d.d_ks[src_slot * d.n_head_kv + idx];
+        d.d_vs[dst_slot * d.n_head_kv + idx] =
+            d.d_vs[src_slot * d.n_head_kv + idx];
       }
     }
   } else {
     __half* kc = static_cast<__half*>(d.d_k);
     __half* vc = static_cast<__half*>(d.d_v);
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
+      const size_t src_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>(d.swa_ring_cap + plan.src_swa_node[step]))
+                       : static_cast<size_t>(plan.src_glob[step]);
+      const size_t dst_slot =
+          d.is_sliding ? (swa_base + static_cast<size_t>((plan.seq_base + step) % d.swa_ring_cap))
+                       : static_cast<size_t>(plan.dst_glob[step]);
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
-        kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
-        vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+        kc[dst_slot * d.kv_dim + idx] = kc[src_slot * d.kv_dim + idx];
+        vc[dst_slot * d.kv_dim + idx] = vc[src_slot * d.kv_dim + idx];
       }
     }
   }
@@ -2146,10 +2166,52 @@ struct GgufTpState {
   std::vector<int> slot_seq_len;
   std::vector<int> slot_max_seq_since_reset;
   std::vector<int> slot_swa_valid_from;
+  std::vector<uint8_t> slot_had_mm;
+  // Idle SWA prefix snapshots preserved across `release_slot_kv()` while global paged blocks drop to ref_count == 0
+  // (LRU-evictable, zero pool starvation) so sequential/cross-slot SWA prefix reuse stays intact.
+  std::vector<uint8_t> idle_swa_valid;
+  std::vector<int> idle_swa_seq_len;
+  std::vector<int> idle_swa_max_seq;
+  std::vector<int> idle_swa_valid_from;
+  std::vector<std::vector<int32_t>> idle_swa_global_blocks;
+  std::vector<std::vector<int32_t>> idle_swa_tokens;
   int last_tree_m = 0;
+  int last_tree_slot = -1;
   std::vector<int32_t> last_slots_glob;
   std::vector<int32_t> last_tree_tokens;
   uint32_t tp_epoch = 0;
+
+  void invalidate_idle_swa(int slot_id) {
+    const size_t sid = static_cast<size_t>(slot_id);
+    if (sid < idle_swa_valid.size()) {
+      idle_swa_valid[sid] = 0u;
+      idle_swa_seq_len[sid] = 0;
+      idle_swa_max_seq[sid] = 0;
+      idle_swa_valid_from[sid] = 0;
+      idle_swa_global_blocks[sid].clear();
+      idle_swa_tokens[sid].clear();
+    }
+  }
+
+  void invalidate_all_idle_swa() {
+    for (int s = 0; s < num_slots; ++s) invalidate_idle_swa(s);
+  }
+
+  bool swa_window_intact(int cur_len, int max_seen, int swa_valid_from, int prefix_len) const {
+    if (kv_xq_bits > 0) return false;
+    if (prefix_len <= 0 || prefix_len > cur_len || prefix_len >= cfg.max_context) {
+      return false;
+    }
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& ls = spec.layers[l];
+      if (!ls.is_sliding) continue;
+      const auto& rt = rk[0].layers[static_cast<size_t>(l)];
+      const int overwritten_end = std::max(swa_valid_from, max_seen - rt.swa_ring_cap);
+      const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
+      if (overwritten_end > oldest_needed) return false;
+    }
+    return true;
+  }
 
   // Dynamic Paged KV Pool (Global layers, shared across both ranks in lockstep):
   PagedKvPool kv_pool;
@@ -2276,6 +2338,13 @@ struct GgufTpState {
     slot_seq_len.assign(static_cast<size_t>(num_slots), 0);
     slot_max_seq_since_reset.assign(static_cast<size_t>(num_slots), 0);
     slot_swa_valid_from.assign(static_cast<size_t>(num_slots), 0);
+    slot_had_mm.assign(static_cast<size_t>(num_slots), 0u);
+    idle_swa_valid.assign(static_cast<size_t>(num_slots), 0u);
+    idle_swa_seq_len.assign(static_cast<size_t>(num_slots), 0);
+    idle_swa_max_seq.assign(static_cast<size_t>(num_slots), 0);
+    idle_swa_valid_from.assign(static_cast<size_t>(num_slots), 0);
+    idle_swa_global_blocks.assign(static_cast<size_t>(num_slots), {});
+    idle_swa_tokens.assign(static_cast<size_t>(num_slots), {});
     slot_mu_frozen.assign(static_cast<size_t>(num_slots), 0u);
     slot_tok_history.assign(static_cast<size_t>(num_slots), {});
     for (const auto& ls : spec.layers) {
@@ -3108,6 +3177,7 @@ struct GgufTpState {
               (kv_xq_bits > 0) ? (rt.n_head_kv_local * (spec.layers[l].head_dim / 128))
                                : rt.n_head_kv_local;
           h_kvd[static_cast<size_t>(l)].swa_ring_cap = rt.swa_ring_cap;
+          h_kvd[static_cast<size_t>(l)].kv_cap_tokens = rt.kv_cap_tokens;
           h_kvd[static_cast<size_t>(l)].is_sliding = spec.layers[l].is_sliding ? 1 : 0;
           h_kvd[static_cast<size_t>(l)].xq_code_bytes =
               (kv_xq_bits > 0) ? kern::gpu::xq_kv2_code_bytes_128(kv_xq_bits) : 0;
@@ -3170,6 +3240,7 @@ struct GgufTpState {
 
       const int logit_cols = std::max(1, rs.head_local_rows);
       AXD_TP2_CK(cudaMalloc(&rs.d_logits, static_cast<size_t>(kMaxSpecWindow) * logit_cols * sizeof(float)));
+      AXD_TP2_CK(rs.gpu_sampler.init());
       AXD_TP2_CK(cudaMalloc(&rs.d_argmax, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_argmax_val, static_cast<size_t>(kMaxSpecWindow) * sizeof(float)));
       AXD_TP2_CK(cudaMalloc(&rs.d_argmax_pval,
@@ -3406,6 +3477,7 @@ struct GgufTpState {
         cf(rs.d_kv_f16_k_tmp); cf(rs.d_kv_f16_v_tmp); cf(rs.d_seq_linear_slots); cf(rs.d_attn_gate);
         cf(rs.d_split_val); cf(rs.d_split_meta);
         cf(rs.d_proj_tmp); cf(rs.d_gate_buf); cf(rs.d_ffn_accum); cf(rs.d_logits);
+        rs.gpu_sampler.free_all();
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
         cf(rs.d_positions); cf(rs.d_slots_glob); cf(rs.d_tree_mask); cf(rs.d_batch_slot_ids); cf(rs.d_page_tables);
@@ -3532,7 +3604,7 @@ struct GgufTpState {
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& ls = spec.layers[l];
       if (!ls.is_sliding) continue;
-      max_copy_start = std::max(max_copy_start, std::max(0, prefix_len - ls.sliding_window));
+      max_copy_start = std::max(max_copy_start, std::max(0, prefix_len - ls.sliding_window + 1));
     }
     exec->run_both([&](int r) {
       auto& rs = rk[r];
@@ -3540,7 +3612,7 @@ struct GgufTpState {
         const auto& ls = spec.layers[l];
         if (!ls.is_sliding) continue;
         const auto& rt = rs.layers[static_cast<size_t>(l)];
-        const int copy_start = std::max(0, prefix_len - ls.sliding_window);
+        const int copy_start = std::max(0, prefix_len - ls.sliding_window + 1);
         const int count = prefix_len - copy_start;
         if (count <= 0) continue;
         const size_t row_b = tp2_kv_row_bytes(rt.kv_local, kv_fmt);
@@ -4439,8 +4511,8 @@ struct GgufTpState {
         (kv_xq_bits > 0) && (!is_batch_decode) && (prefix_before == 0) &&
         (kv_slot_id >= 0) && (kv_slot_id < num_slots) &&
         (slot_mu_frozen[static_cast<size_t>(kv_slot_id)] == 0u);
-    const bool allow_taps = (force_capture_taps || (!is_batch_decode && kv_slot_id == 0)) &&
-                            (rk[0].d_tap_bf16 != nullptr) && (!tap_layer_ids.empty());
+    const bool allow_taps = (rk[0].d_tap_bf16 != nullptr) && (!tap_layer_ids.empty()) &&
+                            (force_capture_taps || is_batch_decode || kv_slot_id >= 0);
     const bool use_ll16 = (!is_prefill_chunk) && chunk_mm_spans.empty() &&
                           (M >= 1 && M <= kMaxSpecWindow);
     const bool can_graph = use_ll16 && (!cuda_graph_disabled) && (!engram_step_active) &&
@@ -4452,6 +4524,10 @@ struct GgufTpState {
       if ((rk[r].head_local_rows & 3) != 0) all_v_mult4 = false;
     }
     const bool need_scaled_logits = need_host_logits || !all_v_mult4;
+    const bool logits_written_scaled = want_top20 ? need_host_logits : need_scaled_logits;
+    if (!skip_lm_head) {
+      last_logits_scaled = logits_written_scaled;
+    }
 
     ++tp_epoch;
     if ((tp_epoch & 0x3FFFFFu) == 0u) tp_epoch = 1u;
@@ -4469,7 +4545,7 @@ struct GgufTpState {
     gkey.has_tree_mask = h_tree_mask ? 1 : 0;
     gkey.is_batch_decode = is_batch_decode ? 1 : 0;
     gkey.last_token_logits_only = last_token_logits_only ? 1 : 0;
-    gkey.need_host_logits = need_scaled_logits ? 1 : 0;
+    gkey.need_host_logits = logits_written_scaled ? 1 : 0;
     gkey.want_top20 = want_top20 ? 1 : 0;
     gkey.has_taps = allow_taps ? 1 : 0;
     gkey.vtq_gpu_embd = gpu_vtq_deq_global ? 1 : 0;
@@ -5543,9 +5619,12 @@ struct GgufTpState {
     std::fill(slot_seq_len.begin(), slot_seq_len.end(), 0);
     std::fill(slot_max_seq_since_reset.begin(), slot_max_seq_since_reset.end(), 0);
     std::fill(slot_swa_valid_from.begin(), slot_swa_valid_from.end(), 0);
+    std::fill(slot_had_mm.begin(), slot_had_mm.end(), 0u);
+    invalidate_all_idle_swa();
     kv_pool.reset_all();
     page_table_dirty = true;
     last_tree_m = 0;
+    last_tree_slot = -1;
     if (!cleanup_err.empty()) {
       vx::fail_kv_invalidated("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
                               "recovery CUDA error(s): {}",
@@ -5661,47 +5740,52 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = 0;
     st_->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
+    st_->slot_had_mm[static_cast<size_t>(slot_id)] = 0u;
+    st_->invalidate_idle_swa(slot_id);
     reset_slot_mu(slot_id);
-    if (st_->has_engram_adapter) {
+    if (st_->has_engram_adapter || st_->any_sliding_layers) {
       st_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
     }
     st_->kv_pool.release_slot(slot_id);
     st_->page_table_dirty = true;
-    if (slot_id == 0) st_->last_tree_m = 0;
+    if (st_->last_tree_slot == slot_id) {
+      st_->last_tree_m = 0;
+      st_->last_tree_slot = -1;
+    }
+    if (last_batch_tree_slot_ == slot_id) {
+      last_batch_tree_slot_ = -1;
+    }
   }
 
   void truncate_slot_kv(int slot_id, int new_seq_len) override {
     st_->validate_slot_id(slot_id, "truncate_slot_kv");
     int& sl = st_->slot_seq_len[static_cast<size_t>(slot_id)];
     sl = std::clamp(new_seq_len, 0, sl);
-    if (sl == 0) reset_slot_mu(slot_id);
-    if (st_->has_engram_adapter) {
+    if (sl == 0) {
+      reset_slot_mu(slot_id);
+      st_->slot_had_mm[static_cast<size_t>(slot_id)] = 0u;
+    }
+    st_->invalidate_idle_swa(slot_id);
+    if (st_->has_engram_adapter || st_->any_sliding_layers) {
       auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
       if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
     }
     st_->kv_pool.truncate_slot(slot_id, sl);
     st_->page_table_dirty = true;
-    if (slot_id == 0) st_->last_tree_m = 0;
+    if (st_->last_tree_slot == slot_id) {
+      st_->last_tree_m = 0;
+      st_->last_tree_slot = -1;
+    }
+    if (last_batch_tree_slot_ == slot_id) {
+      last_batch_tree_slot_ = -1;
+    }
   }
 
   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const override {
     st_->validate_slot_id(slot_id, "can_reuse_slot_kv_prefix");
-    if (st_->kv_xq_bits > 0) return false;
-    const int cur_len = st_->slot_seq_len[static_cast<size_t>(slot_id)];
-    const int max_seen = st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)];
-    const int swa_valid_from = st_->slot_swa_valid_from[static_cast<size_t>(slot_id)];
-    if (prefix_len <= 0 || prefix_len > cur_len || prefix_len >= st_->cfg.max_context) {
-      return false;
-    }
-    for (int l = 0; l < st_->spec.n_layer; ++l) {
-      const auto& ls = st_->spec.layers[l];
-      if (!ls.is_sliding) continue;
-      const auto& rt = st_->rk[0].layers[static_cast<size_t>(l)];
-      const int overwritten_end = std::max(swa_valid_from, max_seen - rt.swa_ring_cap);
-      const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
-      if (overwritten_end > oldest_needed) return false;
-    }
-    return true;
+    const size_t sid = static_cast<size_t>(slot_id);
+    return st_->swa_window_intact(st_->slot_seq_len[sid], st_->slot_max_seq_since_reset[sid],
+                                  st_->slot_swa_valid_from[sid], prefix_len);
   }
 
   int slot_seq_len(int slot_id) const override {
@@ -5748,46 +5832,98 @@ class GgufTpEngineBackend final : public EngineBackend {
       reset_slot_kv(slot_id);
       return 0;
     }
+    const size_t sid = static_cast<size_t>(slot_id);
+    int reused_valid_from = 0;
+    int reused_max_seq = matched_toks;
     if (st_->any_sliding_layers) {
-      // Find a live donor slot with matching prefix and intact SWA window.
-      int donor_slot = -1;
-      for (int s = 0; s < st_->num_slots; ++s) {
-        if (s == slot_id) continue;
-        if (st_->slot_seq_len[static_cast<size_t>(s)] >= matched_toks &&
-            can_reuse_slot_kv_prefix(s, matched_toks)) {
-          bool same_blocks = true;
-          for (size_t b = 0; b < matched_blocks.size(); ++b) {
-            if (st_->kv_pool.phys_block(s, static_cast<int>(b)) != matched_blocks[b]) {
-              same_blocks = false;
-              break;
-            }
-          }
-          if (same_blocks) {
+      auto live_slot_matches = [&](int s) -> bool {
+        const size_t su = static_cast<size_t>(s);
+        if (st_->slot_had_mm[su] != 0u) return false;
+        if (st_->slot_seq_len[su] < matched_toks) return false;
+        if (!can_reuse_slot_kv_prefix(s, matched_toks)) return false;
+        const auto& hist = st_->slot_tok_history[su];
+        if (hist.size() < static_cast<size_t>(matched_toks) ||
+            !std::equal(prompt_tokens.begin(), prompt_tokens.begin() + matched_toks, hist.begin())) {
+          return false;
+        }
+        for (size_t b = 0; b < matched_blocks.size(); ++b) {
+          if (st_->kv_pool.phys_block(s, static_cast<int>(b)) != matched_blocks[b]) return false;
+        }
+        return true;
+      };
+      auto idle_slot_matches = [&](int s) -> bool {
+        const size_t su = static_cast<size_t>(s);
+        if (st_->idle_swa_valid[su] == 0u) return false;
+        if (st_->idle_swa_seq_len[su] < matched_toks) return false;
+        if (!st_->swa_window_intact(st_->idle_swa_seq_len[su], st_->idle_swa_max_seq[su],
+                                    st_->idle_swa_valid_from[su], matched_toks)) {
+          return false;
+        }
+        const auto& gblks = st_->idle_swa_global_blocks[su];
+        if (gblks.size() < matched_blocks.size() ||
+            !std::equal(matched_blocks.begin(), matched_blocks.end(), gblks.begin())) {
+          return false;
+        }
+        const auto& toks = st_->idle_swa_tokens[su];
+        if (toks.size() < static_cast<size_t>(matched_toks) ||
+            !std::equal(prompt_tokens.begin(), prompt_tokens.begin() + matched_toks, toks.begin())) {
+          return false;
+        }
+        return true;
+      };
+
+      // Check `slot_id` itself FIRST for zero-D2D-copy SWA reuse (idle snapshot or live slot).
+      if (idle_slot_matches(slot_id)) {
+        reused_valid_from = st_->idle_swa_valid_from[sid];
+        reused_max_seq = std::max(st_->idle_swa_max_seq[sid], matched_toks);
+      } else if (live_slot_matches(slot_id)) {
+        reused_valid_from = st_->slot_swa_valid_from[sid];
+        reused_max_seq = std::max(st_->slot_max_seq_since_reset[sid], matched_toks);
+      } else {
+        int donor_slot = -1;
+        for (int s = 0; s < st_->num_slots; ++s) {
+          if (s == slot_id) continue;
+          if (live_slot_matches(s)) {
             donor_slot = s;
             break;
           }
         }
+        if (donor_slot < 0) {
+          for (int s = 0; s < st_->num_slots; ++s) {
+            if (s == slot_id) continue;
+            if (idle_slot_matches(s)) {
+              donor_slot = s;
+              break;
+            }
+          }
+        }
+        if (donor_slot < 0) {
+          reset_slot_kv(slot_id);
+          return 0;
+        }
+        st_->copy_swa_window_from_donor_both(donor_slot, slot_id, matched_toks, reused_valid_from);
+        reused_max_seq = matched_toks;
       }
-      if (donor_slot < 0) {
-        reset_slot_kv(slot_id);
-        return 0;
-      }
-      int valid_from = 0;
-      st_->copy_swa_window_from_donor_both(donor_slot, slot_id, matched_toks, valid_from);
-      st_->slot_swa_valid_from[static_cast<size_t>(slot_id)] = valid_from;
-    } else {
-      st_->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
     }
+    st_->invalidate_idle_swa(slot_id);
+    st_->slot_had_mm[sid] = 0u;
     st_->kv_pool.attach_prefix_blocks(slot_id, matched_blocks, prompt_tokens, {});
-    st_->slot_seq_len[static_cast<size_t>(slot_id)] = matched_toks;
-    st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = matched_toks;
-    if (st_->has_engram_adapter) {
-      auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
+    st_->slot_seq_len[sid] = matched_toks;
+    st_->slot_max_seq_since_reset[sid] = reused_max_seq;
+    st_->slot_swa_valid_from[sid] = reused_valid_from;
+    if (st_->has_engram_adapter || st_->any_sliding_layers) {
+      auto& hist = st_->slot_tok_history[sid];
       const size_t keep = std::min<size_t>(static_cast<size_t>(matched_toks), prompt_tokens.size());
       hist.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(keep));
     }
     st_->page_table_dirty = true;
-    if (slot_id == 0) st_->last_tree_m = 0;
+    if (st_->last_tree_slot == slot_id) {
+      st_->last_tree_m = 0;
+      st_->last_tree_slot = -1;
+    }
+    if (last_batch_tree_slot_ == slot_id) {
+      last_batch_tree_slot_ = -1;
+    }
     return matched_toks;
   }
 
@@ -5796,7 +5932,34 @@ class GgufTpEngineBackend final : public EngineBackend {
     // Full 16-token pages are already committed and sealed during prefill_slot / decode.
   }
 
-  void release_slot_kv(int slot_id) override { reset_slot_kv(slot_id); }
+  void release_slot_kv(int slot_id) override {
+    st_->validate_slot_id(slot_id, "release_slot_kv");
+    const size_t sid = static_cast<size_t>(slot_id);
+    const bool keep_idle_swa =
+        st_->any_sliding_layers && (st_->kv_xq_bits == 0) && (st_->slot_had_mm[sid] == 0u) &&
+        (st_->slot_seq_len[sid] > 0);
+    int snap_seq = 0;
+    int snap_max_seq = 0;
+    int snap_valid_from = 0;
+    std::vector<int32_t> snap_blocks;
+    std::vector<int32_t> snap_tokens;
+    if (keep_idle_swa) {
+      snap_seq = st_->slot_seq_len[sid];
+      snap_max_seq = st_->slot_max_seq_since_reset[sid];
+      snap_valid_from = st_->slot_swa_valid_from[sid];
+      snap_blocks = st_->kv_pool.get_slot_pages(slot_id);
+      snap_tokens = st_->slot_tok_history[sid];
+    }
+    reset_slot_kv(slot_id);
+    if (keep_idle_swa && !snap_blocks.empty() && snap_tokens.size() >= static_cast<size_t>(snap_seq)) {
+      st_->idle_swa_valid[sid] = 1u;
+      st_->idle_swa_seq_len[sid] = snap_seq;
+      st_->idle_swa_max_seq[sid] = snap_max_seq;
+      st_->idle_swa_valid_from[sid] = snap_valid_from;
+      st_->idle_swa_global_blocks[sid] = std::move(snap_blocks);
+      st_->idle_swa_tokens[sid] = std::move(snap_tokens);
+    }
+  }
 
   const model::DenseModelSpec& spec() const override { return st_->spec; }
   const plan::SplitPlan& split_plan() const override { return st_->plan; }
@@ -6022,6 +6185,9 @@ class GgufTpEngineBackend final : public EngineBackend {
                        bool /*keep_device_logits*/) override {
     st_->validate_slot_id(slot_id, "prefill_slot");
     if (prompt_tokens.empty()) vx::fail("GgufTpEngineBackend::prefill_slot: empty prompt");
+    st_->invalidate_idle_swa(slot_id);
+    if (!mm_spans.empty()) st_->slot_had_mm[static_cast<size_t>(slot_id)] = 1u;
+    if (last_batch_tree_slot_ == slot_id) last_batch_tree_slot_ = -1;
     const auto t0 = std::chrono::steady_clock::now();
     int& cur_seq = st_->slot_seq_len[static_cast<size_t>(slot_id)];
     int& cur_max_seq = st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)];
@@ -6061,7 +6227,7 @@ class GgufTpEngineBackend final : public EngineBackend {
       const int chunk_start_pos = cur_seq;
       const bool want_slot_taps =
           (st_->rk[0].d_tap_bf16 != nullptr) &&
-          ((st_->on_slot_prefill_tap_chunk != nullptr) || (slot_id == 0 && st_->on_prefill_tap_chunk != nullptr));
+          ((st_->on_slot_prefill_tap_chunk != nullptr) || (st_->on_prefill_tap_chunk != nullptr));
       GgufTpState::Tp2FetchOut fetch{};
       if (is_last) {
         fetch.sync = true;
@@ -6093,7 +6259,7 @@ class GgufTpEngineBackend final : public EngineBackend {
       st_->page_table_dirty = true;
       cur_seq += chunk;
       cur_max_seq = std::max(cur_max_seq, cur_seq);
-      if (st_->has_engram_adapter) {
+      if (st_->has_engram_adapter || st_->any_sliding_layers) {
         auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
         hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
       }
@@ -6117,7 +6283,7 @@ class GgufTpEngineBackend final : public EngineBackend {
           if (st_->on_slot_prefill_tap_chunk) {
             st_->on_slot_prefill_tap_chunk(slot_id, st_->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
                                            chunk_start_pos + sub, n_sub);
-          } else if (slot_id == 0 && st_->on_prefill_tap_chunk) {
+          } else if (st_->on_prefill_tap_chunk) {
             st_->on_prefill_tap_chunk(st_->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
                                       chunk_start_pos + sub, n_sub);
           }
@@ -6134,6 +6300,7 @@ class GgufTpEngineBackend final : public EngineBackend {
   }
 
   int32_t decode_one(int32_t token_id, float* logits_out, bool /*keep_device_logits*/) override {
+    st_->invalidate_idle_swa(0);
     int& cur_seq = st_->slot_seq_len[0];
     st_->check_kv_capacity(cur_seq + 1, "decode_one");
     const auto t0 = std::chrono::steady_clock::now();
@@ -6166,7 +6333,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     if (st_->kv_xq_bits > 0) st_->slot_mu_frozen[0] = 1u;
     st_->page_table_dirty = true;
     cur_seq += 1;
-    if (st_->has_engram_adapter) {
+    if (st_->has_engram_adapter || st_->any_sliding_layers) {
       st_->slot_tok_history[0].push_back(token_id);
     }
     st_->slot_max_seq_since_reset[0] = std::max(st_->slot_max_seq_since_reset[0], cur_seq);
@@ -6178,25 +6345,30 @@ class GgufTpEngineBackend final : public EngineBackend {
     return next_tok;
   }
 
-  void evaluate_tree(const TreeWindow& tree,
-                     int32_t* argmax_per_node,
-                     float* logits_out,
-                     Top20Row* top20_out,
-                     bool /*keep_device_logits*/) override {
+  void evaluate_tree_slot(int slot_id,
+                          const TreeWindow& tree,
+                          int32_t* argmax_per_node,
+                          float* logits_out,
+                          Top20Row* top20_out,
+                          bool keep_device_logits) {
+    (void)keep_device_logits;
+    st_->validate_slot_id(slot_id, "evaluate_tree_slot");
+    st_->invalidate_idle_swa(slot_id);
     const int M = static_cast<int>(tree.tokens.size());
     if (M <= 0 || M > kMaxSpecWindow) {
-      vx::fail("GgufTpEngineBackend::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
+      vx::fail("GgufTpEngineBackend::evaluate_tree_slot: M={} out of [1, {}]", M, kMaxSpecWindow);
     }
     if (static_cast<int>(tree.parent.size()) != M) {
-      vx::fail("GgufTpEngineBackend::evaluate_tree: parent.size() != tokens.size()");
+      vx::fail("GgufTpEngineBackend::evaluate_tree_slot: parent.size() != tokens.size()");
     }
-    const int cur_seq = st_->slot_seq_len[0];
-    st_->check_kv_capacity(cur_seq + M, "evaluate_tree");
+    const size_t sid = static_cast<size_t>(slot_id);
+    const int cur_seq = st_->slot_seq_len[sid];
+    st_->check_kv_capacity(cur_seq + M, "evaluate_tree_slot");
     for (int l = 0; l < st_->spec.n_layer; ++l) {
       const auto& ls = st_->spec.layers[l];
       const auto& rt = st_->rk[0].layers[static_cast<size_t>(l)];
       if (ls.is_sliding && (rt.swa_ring_cap + M > rt.kv_cap_tokens)) {
-        vx::fail("GgufTpEngineBackend::evaluate_tree: SWA scratch overflow on layer {}", l);
+        vx::fail("GgufTpEngineBackend::evaluate_tree_slot: SWA scratch overflow on layer {}", l);
       }
     }
 
@@ -6212,7 +6384,7 @@ class GgufTpEngineBackend final : public EngineBackend {
         mask[0] = 1u;
       } else {
         const int p = tree.parent[static_cast<size_t>(m)];
-        if (p < 0 || p >= m) vx::fail("GgufTpEngineBackend::evaluate_tree: invalid parent[{}] = {}", m, p);
+        if (p < 0 || p >= m) vx::fail("GgufTpEngineBackend::evaluate_tree_slot: invalid parent[{}] = {}", m, p);
         depth[static_cast<size_t>(m)] = depth[static_cast<size_t>(p)] + 1;
         mask[static_cast<size_t>(m)] = mask[static_cast<size_t>(p)] | (1u << m);
       }
@@ -6220,6 +6392,7 @@ class GgufTpEngineBackend final : public EngineBackend {
       st_->last_slots_glob[static_cast<size_t>(m)] = st_->global_scratch_base + m;
     }
     st_->last_tree_m = M;
+    st_->last_tree_slot = slot_id;
 
     const bool want_top20 = (top20_out != nullptr);
     GgufTpState::Tp2FetchOut fetch{};
@@ -6230,7 +6403,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     fetch.logit_rows = M;
     if (st_->has_engram_adapter && st_->engram_adapter) {
       const int n_act = st_->engram_adapter->gather_tree(
-          st_->slot_tok_history[0], tree.tokens.data(), tree.parent.data(), M,
+          st_->slot_tok_history[sid], tree.tokens.data(), tree.parent.data(), M,
           st_->h_engram_c_stage.data(), st_->h_engram_active_stage.data());
       st_->engram_step_active = (n_act > 0);
     } else {
@@ -6240,8 +6413,11 @@ class GgufTpEngineBackend final : public EngineBackend {
                       pos.data(), /*use_tree_swa_slots=*/true, st_->last_slots_glob.data(),
                       mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                       /*need_host_logits=*/(logits_out != nullptr),
-                      want_top20, /*skip_lm_head=*/false, {}, fetch);
-    if (st_->kv_xq_bits > 0) st_->slot_mu_frozen[0] = 1u;
+                      want_top20, /*skip_lm_head=*/false, {}, fetch,
+                      /*h_batch_slot_ids=*/nullptr,
+                      /*kv_slot_id=*/slot_id,
+                      /*force_capture_taps=*/true);
+    if (st_->kv_xq_bits > 0) st_->slot_mu_frozen[sid] = 1u;
 
     if (want_top20) {
       st_->merge_sharded_top20(M, top20_out, argmax_per_node);
@@ -6253,24 +6429,34 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
 
-  void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
+  void commit_tree_path_slot(int slot_id, std::span<const int32_t> accepted_nodes) {
+    st_->validate_slot_id(slot_id, "commit_tree_path_slot");
     if (accepted_nodes.empty()) return;
+    if (st_->last_tree_slot != slot_id) {
+      vx::fail("GgufTpEngineBackend::commit_tree_path_slot: slot {} does not match last evaluated tree slot {}",
+               slot_id, st_->last_tree_slot);
+    }
+    st_->invalidate_idle_swa(slot_id);
     const int K = static_cast<int>(accepted_nodes.size());
-    if (K > kMaxSpecWindow) vx::fail("GgufTpEngineBackend::commit_tree_path: K={} > {}", K, kMaxSpecWindow);
-    int& cur_seq = st_->slot_seq_len[0];
-    st_->check_kv_capacity(cur_seq + K, "commit_tree_path");
-    st_->kv_pool.prepare_write_range(0, cur_seq, K, st_->cow_scratch);
+    if (K > kMaxSpecWindow) vx::fail("GgufTpEngineBackend::commit_tree_path_slot: K={} > {}", K, kMaxSpecWindow);
+    const size_t sid = static_cast<size_t>(slot_id);
+    int& cur_seq = st_->slot_seq_len[sid];
+    st_->check_kv_capacity(cur_seq + K, "commit_tree_path_slot");
+    st_->kv_pool.prepare_write_range(slot_id, cur_seq, K, st_->cow_scratch);
     st_->exec_cow_copies_both(st_->cow_scratch);
 
     Tp2TreeCommitPlan32 cplan{};
     cplan.seq_base = cur_seq;
+    cplan.swa_slot_id = slot_id;
     int32_t accepted_toks[kMaxSpecWindow];
     for (int step = 0; step < K; ++step) {
       const int node = accepted_nodes[static_cast<size_t>(step)];
-      if (node < 0 || node >= st_->last_tree_m) vx::fail("GgufTpEngineBackend::commit_tree_path: node {} out of range", node);
+      if (node < 0 || node >= st_->last_tree_m) {
+        vx::fail("GgufTpEngineBackend::commit_tree_path_slot: node {} out of range", node);
+      }
       const int src_glob = st_->last_slots_glob[static_cast<size_t>(node)];
       const int log_pos = cur_seq + step;
-      const int32_t pb = st_->kv_pool.phys_block(0, log_pos >> kKvPage16Shift);
+      const int32_t pb = st_->kv_pool.phys_block(slot_id, log_pos >> kKvPage16Shift);
       cplan.src_swa_node[step] = node;
       cplan.src_glob[step] = src_glob;
       cplan.dst_glob[step] = (pb << kKvPage16Shift) | (log_pos & kKvPage16Mask);
@@ -6295,22 +6481,68 @@ class GgufTpEngineBackend final : public EngineBackend {
       }
     });
 
-    commit_slot_kv_tokens(0, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
-    if (st_->has_engram_adapter) {
-      auto& hist = st_->slot_tok_history[0];
+    commit_slot_kv_tokens(slot_id, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
+    if (st_->has_engram_adapter || st_->any_sliding_layers) {
+      auto& hist = st_->slot_tok_history[sid];
       if (hist.size() > static_cast<size_t>(cur_seq)) hist.resize(static_cast<size_t>(cur_seq));
       hist.insert(hist.end(), accepted_toks, accepted_toks + K);
     }
     st_->page_table_dirty = true;
     cur_seq += K;
-    st_->slot_max_seq_since_reset[0] = std::max(st_->slot_max_seq_since_reset[0], cur_seq);
+    st_->slot_max_seq_since_reset[sid] = std::max(st_->slot_max_seq_since_reset[sid], cur_seq);
     st_->stats.decode_tokens += accepted_nodes.size();
+  }
+
+  void evaluate_tree(const TreeWindow& tree,
+                     int32_t* argmax_per_node,
+                     float* logits_out,
+                     Top20Row* top20_out,
+                     bool keep_device_logits) override {
+    evaluate_tree_slot(0, tree, argmax_per_node, logits_out, top20_out, keep_device_logits);
+  }
+
+  void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
+    commit_tree_path_slot(0, accepted_nodes);
   }
 
   void evaluate_batch(std::span<const BatchSeqWindow> windows,
                       int32_t* argmax_out,
-                      bool /*keep_device_logits*/) override {
+                      bool keep_device_logits) override {
     if (windows.empty()) vx::fail("GgufTpEngineBackend::evaluate_batch: empty windows");
+    bool any_nonlinear_tree = false;
+    for (const auto& w : windows) {
+      if (!w.parent.empty()) {
+        if (w.parent.size() != w.tokens.size()) {
+          vx::fail("GgufTpEngineBackend::evaluate_batch: slot {} parent.size()={} != tokens.size()={}",
+                   w.slot_id, w.parent.size(), w.tokens.size());
+        }
+        for (size_t j = 1; j < w.parent.size(); ++j) {
+          if (w.parent[j] != static_cast<int32_t>(j - 1)) {
+            any_nonlinear_tree = true;
+            break;
+          }
+        }
+      }
+      if (any_nonlinear_tree) break;
+    }
+    if (any_nonlinear_tree) {
+      if (windows.size() > 1) {
+        vx::fail("GgufTpEngineBackend::evaluate_batch: non-linear tree parent masks are unsupported across {} concurrent windows",
+                 windows.size());
+      }
+      const auto& w = windows[0];
+      last_batch_windows_.clear();
+      TreeWindow tw{};
+      tw.tokens = w.tokens;
+      tw.parent = w.parent;
+      evaluate_tree_slot(w.slot_id, tw, argmax_out, /*logits_out=*/nullptr, /*top20_out=*/nullptr,
+                         keep_device_logits);
+      last_batch_tree_slot_ = w.slot_id;
+      return;
+    }
+    (void)keep_device_logits;
+    last_batch_tree_slot_ = -1;
+
     int32_t tokens[kMaxSpecWindow];
     int32_t positions[kMaxSpecWindow];
     int32_t slot_ids[kMaxSpecWindow];
@@ -6320,6 +6552,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     int M = 0;
     for (const auto& w : windows) {
       st_->validate_slot_id(w.slot_id, "evaluate_batch");
+      st_->invalidate_idle_swa(w.slot_id);
       const int cnt = static_cast<int>(w.tokens.size());
       if (cnt <= 0) vx::fail("GgufTpEngineBackend::evaluate_batch: empty window for slot {}", w.slot_id);
       if (M + cnt > kMaxSpecWindow) {
@@ -6375,7 +6608,7 @@ class GgufTpEngineBackend final : public EngineBackend {
                       positions, /*use_tree_swa_slots=*/false, nullptr, nullptr,
                       /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                       /*need_host_logits=*/false, /*want_top20=*/false, /*skip_lm_head=*/false,
-                      {}, fetch, slot_ids, /*kv_slot_id=*/0);
+                      {}, fetch, slot_ids, /*kv_slot_id=*/0, /*force_capture_taps=*/true);
     if (st_->kv_xq_bits > 0) {
       for (const auto& w : windows) st_->slot_mu_frozen[static_cast<size_t>(w.slot_id)] = 1u;
     }
@@ -6388,6 +6621,17 @@ class GgufTpEngineBackend final : public EngineBackend {
   }
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
+    if (last_batch_tree_slot_ >= 0) {
+      const int tree_slot = last_batch_tree_slot_;
+      last_batch_tree_slot_ = -1;
+      if (commits.empty()) return;
+      if (commits.size() != 1 || commits[0].slot_id != tree_slot) {
+        vx::fail("GgufTpEngineBackend::commit_batch_paths: expected single tree commit for slot {} (got {} commits)",
+                 tree_slot, commits.size());
+      }
+      commit_tree_path_slot(commits[0].slot_id, commits[0].accepted_nodes);
+      return;
+    }
     for (const auto& c : commits) {
       st_->validate_slot_id(c.slot_id, "commit_batch_paths");
       const int base_pos = st_->slot_seq_len[static_cast<size_t>(c.slot_id)];
@@ -6408,7 +6652,7 @@ class GgufTpEngineBackend final : public EngineBackend {
           }
         }
         commit_slot_kv_tokens(c.slot_id, base_pos, acc_toks);
-        if (st_->has_engram_adapter) {
+        if (st_->has_engram_adapter || st_->any_sliding_layers) {
           auto& hist = st_->slot_tok_history[static_cast<size_t>(c.slot_id)];
           if (hist.size() > static_cast<size_t>(base_pos)) hist.resize(static_cast<size_t>(base_pos));
           hist.insert(hist.end(), acc_toks.begin(), acc_toks.end());
@@ -6830,6 +7074,7 @@ class GgufTpEngineBackend final : public EngineBackend {
   };
   std::unique_ptr<GgufTpState> st_;
   std::vector<LastBatchWin> last_batch_windows_;
+  int last_batch_tree_slot_ = -1;
 };
 
 }  // namespace

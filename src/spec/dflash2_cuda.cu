@@ -2599,6 +2599,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
   if (s->H == 2048) {
+    s->gamma = 1.15f;
+    s->gamma_relax = 0.68f;
     s->dmtp_min_t1_p = 0.45f;
     s->dmtp_r2_ms = 6.10f;
     s->dmtp_r3_ms = 6.40f;

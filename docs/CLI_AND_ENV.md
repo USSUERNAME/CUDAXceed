@@ -182,6 +182,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
   - Enables L3 NVMe persistent prefix cache (`*.vxp`, default max `16 GB` with LRU eviction and startup index warming across cold restarts).
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: Caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): Per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
+- **`--chunk <rows>`**: Explicit prefill chunk rows override for `vx serve` / `vx bench` / `vx-prefill` (overrides auto VRAM chunk sizing when specified).
+- **`--ple-direct` / `--ple-map` / `--ple-lock`**: Controls per-layer token embedding (PLE) host residency (`--ple-direct` keeps direct file reads, `--ple-map` uses zero-copy `mmap`, `--ple-lock` / `VX_PLE_LOCK=1` locks mapped PLE pages in RAM via `mlock()` on Linux when `RLIMIT_MEMLOCK` allows).
 - **`--track-opt s3:...`**: Offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
 ### Serving, Adapters & Security
@@ -322,7 +324,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_GPU_SHARE`** | *(unset)* | Optional per-GPU CSV/colon workload weights (e.g. `70:30`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0`=disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0`=serialized stages, `1`=overlapped). |
-| **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire (`0`=FP32; `2`=FP16 D2H/FP32 H2D; `1`=Full FP16). |
+| **`VX_TP_HOST_FP16`** | `auto` | Pure-PCIe Host-L3 AllReduce wire (`auto`=FP16 in Default non-invariant/non-verify, FP32 in Exact/Reproducible/Verify; `0`=FP32; `2`=FP16 D2H/FP32 H2D; `1`=Full FP16). |
 | **`VX_DECODE_DCP`** | `auto` | Topology-adaptive Decode Context Parallelism across fast P2P/NVLink (`world` in `{2,3,4}` at `ctx>=8192`; `auto\|1\|0`). |
 | **`VX_TP_LL16`** | `1` | NVLink `LL16` low-latency AllReduce for `TP+EP` decode windows (`0`=legacy path). |
 | **`VX_TP_LL16_EAGER`** | `1` | Concurrent peer prefetch on `WORLD=4` `SS4` (`0`=disable). |
@@ -343,6 +345,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_POP_AUTOCACHE`** | `1` | Persists observed MoE popularity profiles (`0`=off; uses embedded Qwen4 cold-start profile). |
 | **`VX_PF_SHORT_MAX`** | *(auto)* | Prompt length threshold switching `CertainChain` decode-graph prefill to S4 chunked prefill. |
 | **`VX_PLE_VRAM`** | `auto` | Place per-layer token embedding (PLE) table in VRAM when headroom permits (`0\|1\|auto`). |
+| **`VX_PLE_LOCK`** | `0` | Lock mapped PLE table pages in physical RAM via `mlock()` on Linux (`0`=off, `1`=lock; overridden by `--ple-lock`). |
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
 | **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `1` / `128` | Async multi-wave H2D fill for lent S4 workspace (`0`=full sync; wave cap `[64, 4096]` MiB). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` / `1` | Parallel NUMA shard prefetching and weight upload (`0`=disable). |
@@ -512,6 +515,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
+| **`VX_PERSISTENT_DECODE`** | `auto` | SM-level single-launch persistent megakernel for VRAM-resident `M=1` `ATXQ`/`VXQ` FFN decode (`auto`=enabled on `sm_80+` for compact `<=T3.0` tiers, `1`=force all tiers, `det`=deterministic down, `0`=legacy multi-kernel; honors `VX_MODE` and Green Context SM partition). |
 | **`AXD_ADAPTIVE_DRAFT_K`** | `0` | Opt-in adaptive draft `K` for Dense DFlash2 (`0` default keeps full `B=16` since Dense weight transfer is `B`-invariant for `B<=16`; `1`=opt-in). |
 | **`AXD_VOLTA_Q4K_TC_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` Tensor Core decode path when using INT8 KV cache (`0` keeps parity-safe path with INT8 KV). |
 | **`AXD_VOLTA_Q4K_MMQ_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` MMQ prompt reduction order when using INT8 KV cache (`0` keeps default prompt reduction order). |
@@ -521,6 +525,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
+| **`VX_GREEN_CTX`** | `0` | Opt-in CUDA 12.4+ Green Contexts SM partitioning for auxiliary H2D/promotion/overlap streams via zero-`libcuda` dynamic Driver API (`0`=off, `1`=on, `auto`=enable when supported; fail-safe fallback). |
+| **`VX_GREEN_CTX_AUX_SMS`** | `0` | Optional SM count reserved for the auxiliary Green Context partition when `VX_GREEN_CTX` is enabled (`0`=arch minimum quantum: `2` on `sm_7x`, `4` on `sm_8x`, `8` on `sm_90+`). |
 | **`VX_PROBE_CACHE_DIR`** | `~/.cache/voltaxceed` | Directory storing hardware probe and autotune caches. |
 | **`VX_SIM_VRAM_GB`** / **`VX_SIM_LINK_GBS`** | *(unset)* | Simulated per-card VRAM or PCIe link speed overrides for planner testing. |
 | **`VX_WDDM_CAP_FRAC`** | `0.865` | Windows WDDM process VRAM cap fraction (`[0.50, 0.95]`, `0.865` ≈ `7.43 GB` on 8 GiB). |

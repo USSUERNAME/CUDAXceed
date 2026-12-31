@@ -1484,7 +1484,8 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     s.p_use_ewma = 1.0 / ev;
   }
   s.g2_recent = get("g2_pick", "value") == "recent" ? 2 : 0;  // recent misses first in the g2 list (2 windows: defer_after)
-  s.shadow_tail = !s.reproducible && get("shadow_tail", "1") != "0";
+  // VoltaXceed#79: wall-clock-jitter-driven shadow_tail is opt-in only (s3:shadow_tail=1) to preserve T=0 determinism.
+  s.shadow_tail = !s.reproducible && get("shadow_tail", "0") != "0";
   s.shadow_margin_us = s3_parse_d(get("shadow_margin_us", "45.0"));
   if (!std::isfinite(s.shadow_margin_us) || s.shadow_margin_us < 0.0 || s.shadow_margin_us > 1e6)
     fail("VX_S3 shadow_margin_us={}: finite value in [0, 1e6] us required", s.shadow_margin_us);
@@ -2929,11 +2930,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   }
   if (s.cfg.tail_rank >= 0 && !e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
     if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0) {
-      fail("s3: tail_skip={} is lossy and cannot be enabled in {} mode",
-           s.cfg.tail_rank, e.cfg.sel.mode == kern::Mode::Exact ? "Exact" : "disabled");
+      fail("s3: tail_skip={} requires Default/fast mode (non-reproducible) and --opt-in tail-skip-r7 (or --mode fast)",
+           s.cfg.tail_rank);
     }
     s.cfg.tail_rank = -1;
-    cpu_note += "S3: tail skip left out (lossy; this mode takes exact-grade entries only, or --disable s3_tail_skip/s3). ";
+    cpu_note += "S3: tail skip off by default (lossy; enable via --mode fast or --opt-in tail-skip-r7). ";
   }
   if (s.cfg.tail_rank >= 0 && s.cfg.tail_mode == 2 && s.cfg.reproducible) {  // window mode depends on co-scheduled rows (not batch-invariant)
     if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0 && o.count("tail_mode") && o.at("tail_mode") == "window") {
@@ -2941,6 +2942,11 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
     s.cfg.tail_rank = -1;
     cpu_note += "S3: tail skip tail_mode=window left out in reproducible mode (it depends on the other rows of the window). ";
+  }
+  if (s.cfg.tail_rank >= 0) {
+    std::fprintf(stderr,
+                 "s3: notice: lossy tail-skip active (rank>=%d, mode=%d); use --mode lossless or --disable tail-skip-r7 for exact greedy T=0\n",
+                 s.cfg.tail_rank, s.cfg.tail_mode);
   }
   if (s.cfg.tail_defer && s.cfg.tail_rank < 0) {  // tail-defer defers the tail skip's own cells: nothing to defer without it
     s.cfg.tail_defer = 0;

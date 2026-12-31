@@ -306,6 +306,7 @@ DENSE_SHARED_SRC_FILES = [
     "gguf/gguf.h",
     "gpu/arch_policy.cuh",
     "gpu/device_ctx.cuh",
+    "gpu/green_ctx.cuh",
     "kern/expert_lane_layout.h",
     "kern/dense_gemv_dec.cuh",
     "kern/dense_tc2_mma.cuh",

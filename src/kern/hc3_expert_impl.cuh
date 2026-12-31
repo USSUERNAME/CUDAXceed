@@ -29,12 +29,14 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <type_traits>
 #include <cuda_fp16.h>
 #include "gpu/device_ctx.cuh"
 #include "kern/dense_expert.cuh"
 #if defined(CX_ARCH_PACK_VOLTA)
 #include "kern/vtq_hc3.cuh"
+#include "kern/vtq_direct.cuh"
 #endif
 #include "kern/fitq_hc3.cuh"
 #include "kern/xq_moe_hc3.cuh"
@@ -1734,6 +1736,34 @@ inline bool bw_fp4_hc3_active() {
   return false;
 #endif
 }
+inline bool volta_vtq_hc3_active() {
+#if defined(CX_ARCH_PACK_VOLTA)
+  static const int env_v = [] {
+    const char* e = std::getenv("VX_VOLTA_VTQ_HC3");
+    if (!e || !*e) return -1;  // unset/auto -> enabled by default on Volta sm_70 canonical VTQ HC3
+    const std::string_view sv(e);
+    if (sv == "auto" || sv == "AUTO" || sv == "Auto") return -1;
+    if (sv == "0" || sv == "off" || sv == "OFF" || sv == "false" || sv == "FALSE") return 0;
+    if (sv == "1" || sv == "on" || sv == "ON" || sv == "true" || sv == "TRUE") return 1;
+    return std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (env_v == 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  static std::atomic<int> s_is_v70[64] = {};  // 0 = unknown, 1 = sm_70, -1 = other
+  int c = s_is_v70[dev].load(std::memory_order_relaxed);
+  if (c == 0) {
+    int maj = 0, min = 0;
+    (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    (void)cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+    c = (maj == 7 && min == 0) ? 1 : -1;
+    s_is_v70[dev].store(c, std::memory_order_relaxed);
+  }
+  return c > 0;
+#else
+  return false;
+#endif
+}
 #if defined(CX_ARCH_PACK_VOLTA)
 // The QP kernels consume the same groups as HC3. Four 32-element Q8 blocks
 // provide enough storage for one quadpair-ordered 128-element activation.
@@ -1755,17 +1785,25 @@ bool launch_volta_vtq_qp(int gu, int dn, const exec::WindowHeader* hdr, const ui
   const unsigned qblocks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
   prep_act128_kernel<<<1 + qblocks, 256, 0, stream>>>(hdr, ptr, cells, d.n_used, g, x, d.H, rows, xq);
   const int blocks = 3 * sms;  // three resident CTAs per SM
+  const int dm_gu = direct_mode(false);
+  const int dm_dn = direct_mode(true);
   auto gate = [&]<int T>() {
     if (rows <= 2)
       vtq_hc3_gulop_sk4_r1_kernel<T><<<blocks, 256, 0, stream>>>(
           g->grp_ptr, g->grp_start, &g->n_groups, g->ent_tok, xq, slab, d.ff, d.H, sc.gate, sc.up);
+    else if (dm_gu)
+      launch_direct<T, false>(dm_gu, cells, d.H, d.ff, stream, g->grp_ptr, g->grp_start,
+                              &g->n_groups, g->ent_tok, xq, slab, sc.gate, sc.up);
     else
       vtq_hc3_gulop_qp_kernel<T><<<blocks, 256, 0, stream>>>(
           g->grp_ptr, g->grp_start, &g->n_groups, g->ent_tok, xq, slab, d.ff, d.H, sc.gate, sc.up);
   };
   const dim3 grid(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
   auto down = [&]<int T>() {
-    if (d.ff == 512)
+    if (dm_dn)
+      launch_direct<T, true>(dm_dn, cells, d.H, d.ff, stream, g->grp_ptr, g->grp_start,
+                             &g->n_groups, g->ent_dst, hq, 2 * slab, out, nullptr);
+    else if (d.ff == 512)
       vtq_hc3_exp_down_nb4_qp_kernel<T><<<grid, 128, 0, stream>>>(
           g->grp_ptr, g->grp_start, &g->n_groups, g->ent_dst, hq, 2 * slab, d.H, out);
     else
@@ -1793,7 +1831,7 @@ inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) 
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
   if (vx::kern::xq_k::is_xq_blk128(type)) return true;  // XQ v2.2 Blk128F16 (VXQ 80-92, ATXQ 96-108)
-  if (vx::quant::vtq::is_vtq(type)) return bw_fp4_hc3_active();  // Blackwell sm_120a/121a native VTQ 1.0 (64-69)
+  if (vx::quant::vtq::is_vtq(type)) return bw_fp4_hc3_active() || volta_vtq_hc3_active();  // Blackwell sm_12x & Volta sm_70 native VTQ 1.0 (64-69)
   type = vx::kern::lane::base(type);
   if (type == T_Q8_0) return q8_on();
   if (type == T_GGML_NVFP4) return bw_fp4_hc3_active();
@@ -1967,7 +2005,8 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
     uint64_t* __restrict__ cell_ptr, MoeStats* __restrict__ tp_stats,
     Groups* __restrict__ G, const float* __restrict__ x, int64_t nx_per_row, block_q8_1* __restrict__ xq,
     bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr,
-    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32) {
+    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32, bool vtq_x = false) {
+  (void)vtq_x;
   const int n_rows = hdr->n_rows;
   if (static_cast<int>(blockIdx.x) >= 1) {
     if (n_rows <= 0) return;
@@ -1978,7 +2017,12 @@ __global__ void __launch_bounds__(128, 6) fused_rp_v2_r1_kernel(
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const float4 xv = __ldg(reinterpret_cast<const float4*>(
             x + static_cast<int64_t>(b) * 128 + lane * 4));
-        fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<fitq_k::FitqAct128*>(xq) + b);
+#if defined(CX_ARCH_PACK_VOLTA)
+        if (vtq_x)
+          vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<vtq_k::VtqAct128*>(xq) + b);
+        else
+#endif
+          fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<fitq_k::FitqAct128*>(xq) + b);
       }
     } else {
       const long long i = static_cast<long long>(blockIdx.x - 1) * 128 + threadIdx.x;
@@ -2139,7 +2183,8 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
     uint64_t* __restrict__ cell_ptr, MoeStats* __restrict__ tp_stats,
     Groups* __restrict__ G, const float* __restrict__ x, int64_t nx_per_row, block_q8_1* __restrict__ xq,
     bool bump_windows, block_q8_1* __restrict__ xq2 = nullptr,
-    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32) {
+    const uint8_t* __restrict__ shg_w = nullptr, int shg_type = T_F32, bool vtq_x = false) {
+  (void)vtq_x;
   const int n_rows = hdr->n_rows;
   if (static_cast<int>(blockIdx.x) >= R) {
     if constexpr (FITQ_X) {
@@ -2151,7 +2196,12 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const float4 xv = __ldg(reinterpret_cast<const float4*>(
             x + static_cast<int64_t>(r) * nx_per_row + static_cast<int64_t>(b) * 128 + lane * 4));
-        fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<fitq_k::FitqAct128*>(xq) + idx);
+#if defined(CX_ARCH_PACK_VOLTA)
+        if (vtq_x)
+          vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<vtq_k::VtqAct128*>(xq) + idx);
+        else
+#endif
+          fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, reinterpret_cast<fitq_k::FitqAct128*>(xq) + idx);
       }
     } else {
       const long long i = static_cast<long long>(blockIdx.x - R) * 128 + threadIdx.x;
@@ -2428,7 +2478,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
 }
 
 int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer, bool all_vram) {
-  if (needs_r128_act(gu_type) && (d.H % 128) != 0) return 0;
+  if ((needs_r128_act(gu_type) || vx::quant::vtq::is_vtq(gu_type)) && (d.H % 128) != 0) return 0;
   static const bool av_q8 = [] {
     const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
     return !e || !*e || std::atoi(e) != 0;
@@ -2447,6 +2497,12 @@ int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer
   if (bw_fp4_hc3_active() && (vx::quant::vtq::is_vtq(gu_type) || gu_type == T_GGML_NVFP4 ||
                               gu_type == T_MXFP4 || gu_type == T_NVFP4)) {
     return 1;
+  }
+  // Volta sm_70 canonical VTQ (ids 64..69 >= 64 -> bypass uint64_t gu_mask shift!) uses fused route+prep with VtqAct128!
+  if (volta_vtq_hc3_active() && vx::quant::vtq::is_vtq(gu_type)) {
+    const Knobs& K = knobs();
+    const int gsel = K.gu_set ? K.gu : 1;
+    return gsel == 1 ? 1 : 0;
   }
   const int rows = cells / d.n_used;
   const Knobs& K = knobs();
@@ -2488,13 +2544,19 @@ void launch_fused_route_prep(
                               : static_cast<unsigned>((static_cast<int64_t>(R) * d.H + 127) / 128);
   const unsigned grid = static_cast<unsigned>(R) + x_blks;
   const int ep_bucket = (ep_n <= 128) ? 128 : ((ep_n <= 256) ? 256 : 512);
+  // Encoding within the stable hc3_expert.cuh signature:
+  //   (fitq_x=false, two_limb=false) -> 1-limb block_q8_1
+  //   (fitq_x=false, two_limb=true)  -> 2-limb block_q8_1
+  //   (fitq_x=true,  two_limb=false) -> FitqAct128 (1xR_128)
+  //   (fitq_x=true,  two_limb=true)  -> VtqAct128  (2xR_64 quadpair)
+  const bool vtq_x = fitq_x && two_limb;
   block_q8_1* xq2_ptr = (!fitq_x && two_limb) ? sc.xq2 : nullptr;
   if (R == 1) {
     const bool e256 = d.n_expert <= 256;
 #define XFRP1(FX, KK, E256)                                                                                          \
   fused_rp_v2_r1_kernel<FX, KK, E256><<<grid, 128, 0, s>>>(                                                          \
       hdr, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,                                            \
-      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type)
+      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type, vtq_x)
     if (fitq_x) {
       if (d.n_used == 8) { if (e256) XFRP1(true, 8, true); else XFRP1(true, 8, false); }
       else               { if (e256) XFRP1(true, 10, true); else XFRP1(true, 10, false); }
@@ -2508,7 +2570,7 @@ void launch_fused_route_prep(
 #define XFRP(FX, KK, MEP)                                                                                            \
   fused_rp_v2_kernel<FX, KK, MEP><<<grid, 128, 0, s>>>(                                                              \
       hdr, R, cells, d.n_expert, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,                                  \
-      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type)
+      chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq, bump_windows, xq2_ptr, shg_w, shg_type, vtq_x)
   if (fitq_x) {
     if (d.n_used == 8) {
       if (ep_bucket == 128) XFRP(true, 8, 128);
@@ -2628,10 +2690,13 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
   const bool gu_xq = vx::kern::xq_k::is_xq_blk128(gu_type) && ((d.H % 128) == 0);
   const bool dn_xq_ok = vx::kern::xq_k::is_xq_blk128(down_type) && ((d.ff % 128) == 0);
+  const bool volta_vtq_on = volta_vtq_hc3_active();
+  const bool gu_vtq = volta_vtq_on && vx::quant::vtq::is_vtq(gu_type) && ((d.H % 128) == 0);
+  const bool dn_vtq_ok = volta_vtq_on && vx::quant::vtq::is_vtq(down_type) && ((d.ff % 128) == 0);
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
-  const bool gu_mask_ok = gu_xq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
+  const bool gu_mask_ok = gu_xq || gu_vtq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
   const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask_ok) ? gsel : 0;
   const bool dn_q8_ok = (q8_on() || iq4_q4k_on(rows)) && down_type == T_Q8_0;
   const bool dn_nvfp4_ok = nvfp4_on(rows) && (down_type == T_MXFP4 || down_type == T_NVFP4);
@@ -2641,19 +2706,23 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const bool gu_fitq = vx::quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
   const bool gu_r128 = gu_fitq || gu_xq;
   const bool dn_r128_ok = dn_fitq_ok || dn_xq_ok;
-  const bool dn_mask_ok = dn_xq_ok || (down_type >= 0 && down_type < 64 && (((K.dn_types >> down_type) & 1ull) != 0ull));
-  const bool dnq = (dsel == 1 || (dsel == 2 && dn_r128_ok)) && dn_mask_ok &&
-                   (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok || dn_r128_ok);
-  const bool dn2 = dsel == 2 && !dn_r128_ok && dn_mask_ok &&
+  const bool dn_mask_ok = dn_xq_ok || dn_vtq_ok || (down_type >= 0 && down_type < 64 && (((K.dn_types >> down_type) & 1ull) != 0ull));
+  const bool dnq = (dsel == 1 || (dsel == 2 && (dn_r128_ok || dn_vtq_ok))) && dn_mask_ok &&
+                   (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok || dn_r128_ok || dn_vtq_ok);
+  const bool dn2 = dsel == 2 && !dn_r128_ok && !dn_vtq_ok && dn_mask_ok &&
                    (down_type == T_IQ4_NL || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok);
   if (gum == 0 && !dnq && !dn2) {  // both halves on the v4/v2 path: the dense track's launches as they are
     dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s, canon);
     dense::launch_expert_down2(down_type, hdr, cell_ptr, slab, down_row, hbuf, d, dbuf, cells, s);
     return;
   }
-  const int64_t nx = (gum && !gu_r128) ? static_cast<int64_t>(rows) * d.H : 0;  // FITQ/XQ quantizes x into FitqAct128 below
+  const int64_t nx = (gum && !gu_r128 && !gu_vtq) ? static_cast<int64_t>(rows) * d.H : 0;  // FITQ/XQ/VTQ quantize x into Act128 below
   const auto* fitq_xq = reinterpret_cast<const fitq_k::FitqAct128*>(
       (gu_r128 && xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
+#if defined(CX_ARCH_PACK_VOLTA)
+  const auto* vtq_xq = reinterpret_cast<const vtq_k::VtqAct128*>(
+      (gu_vtq && xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
+#endif
   if (!skip_prep) {
     if (gum && gu_r128) {
       if (xq_ready) {
@@ -2665,6 +2734,17 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
         prep_act128_kernel<<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
                                                      reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
       }
+#if defined(CX_ARCH_PACK_VOLTA)
+    } else if (gum && gu_vtq) {
+      if (xq_ready) {
+        prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+      } else {
+        // M5.1c (Volta VTQ): Fused Groups prep (block 0) + VtqAct128 quant(x) (blocks 1..qblks) in ONE single launch.
+        const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+        prep_act128_kernel<<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
+                                                     reinterpret_cast<vtq_k::VtqAct128*>(sc.xq));
+      }
+#endif
     } else {
       prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,
                                                                               gum == 2 ? sc.xq2 : nullptr);
@@ -2725,6 +2805,11 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     if (dn_r128_ok && dnq) {
       fitq_k::fitq_hc3_hbuf_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(
           hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, reinterpret_cast<fitq_k::FitqAct128*>(sc.hq));
+#if defined(CX_ARCH_PACK_VOLTA)
+    } else if (dn_vtq_ok && dnq) {
+      vtq_k::vtq_hc3_hbuf_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(
+          hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, reinterpret_cast<vtq_k::VtqAct128*>(sc.hq));
+#endif
     } else if (dn2)
       h_q8_2l_entries_kernel<<<sw_blocks, 256, 0, s>>>(hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, sc.hq, sc.hq2);
     else
@@ -2758,6 +2843,16 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     break;
       XFQG(T_FITQ_T2) XFQG(T_FITQ_T2P5) XFQG(T_FITQ_T3) XFQG(T_FITQ_T3P5) XFQG(T_FITQ_T4) XFQG(T_FITQ_T5)
 #undef XFQG
+#if defined(CX_ARCH_PACK_VOLTA)
+#define XVQG(T)                                                                                                      \
+  case T:                                                                                                            \
+    vtq_k::vtq_hc3_gulop_canon_kernel<T><<<nb, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,      \
+                                                            vtq_xq, L.up_off, L.gu_row, L.n_ff, L.n_embd,            \
+                                                            sc.gate, sc.up);                                         \
+    break;
+      XVQG(T_VTQ_T2) XVQG(T_VTQ_T2P5) XVQG(T_VTQ_T3) XVQG(T_VTQ_T3P5) XVQG(T_VTQ_T4) XVQG(T_VTQ_T5)
+#undef XVQG
+#endif
       default: vx::fail("hc3::launch: no gulop kernel for ggml type {}", gu_type);
     }
   }
@@ -2812,6 +2907,26 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
 #undef XFQD
       default: break;
     }
+#if defined(CX_ARCH_PACK_VOLTA)
+  } else if (dnq && dn_vtq_ok) {
+    if (gum) {
+      const unsigned sw_grid = static_cast<unsigned>((static_cast<int64_t>(cells) * (d.ff >> 7) + 7) / 8);
+      vtq_k::vtq_hc3_swiglu_entries_kernel<<<sw_grid, 256, 0, s>>>(
+          sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, reinterpret_cast<vtq_k::VtqAct128*>(sc.hq));
+    }
+    const dim3 vdn_grid(static_cast<unsigned>((d.H + 7) / 8), dn_gy);
+    switch (down_type) {
+#define XVQDCN(T)                                                                                                           \
+  case T:                                                                                                                   \
+    vtq_k::vtq_hc3_exp_down_canon_kernel<T><<<vdn_grid, 256, 0, s>>>(G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,    \
+                                                                     reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq),      \
+                                                                     L.down_off, L.d_row, L.n_ff, L.n_embd, dbuf);          \
+    break;
+      XVQDCN(T_VTQ_T2) XVQDCN(T_VTQ_T2P5) XVQDCN(T_VTQ_T3) XVQDCN(T_VTQ_T3P5) XVQDCN(T_VTQ_T4) XVQDCN(T_VTQ_T5)
+#undef XVQDCN
+      default: break;
+    }
+#endif
   } else if (dnq) {
     if (gum) swiglu_q8_1_entries_kernel<<<sw_blocks, 256, 0, s>>>(sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, sc.hq);
     if (down_type == T_IQ4_NL)

@@ -26,10 +26,12 @@
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
 #include "gpu/device_ctx.cuh"
+#include "gpu/green_ctx.cuh"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
+#include "kern/gpu_persistent_decode.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "kern/gpu_xq_v22.cuh"
 #include "kern/gpu_xq_kv_v2.cuh"
@@ -805,9 +807,16 @@ struct GgufEngineImpl {
   bool need_xq_fp32_fallback = false;
   bool allow_adapair_mode = false;
 
-  // Streams & Events for 3-Way Hardware Overlap
+  // Streams & Events for 3-Way Hardware Overlap (optional CUDA 12.4+ Green Contexts SM partition)
+  vx::gpu::GreenCtxPartition green_ctx;
   cudaStream_t compute_stream = nullptr;
   cudaStream_t dma_stream = nullptr;
+  // Optional SM-Level Single-Launch Persistent Megakernel FFN Decode (`VX_PERSISTENT_DECODE`)
+  axd::kern::persistent::PersistentDecodeWorkspace persistent_ws;
+  axd::kern::persistent::PersistentFfnLayerDesc* d_persistent_ffn_descs = nullptr;
+  std::vector<uint8_t> layer_can_persistent_ffn;
+  int persistent_decode_mode = 2;  // 0=off, 1=force all ATXQ/VXQ tiers, 2=auto (sm_80+, <=T3.0)
+  bool persistent_decode_det = false;
   cudaEvent_t ev_x_ready = nullptr;
   cudaEvent_t ev_embd_raw_copied = nullptr;
   bool embd_raw_pending = false;
@@ -1072,8 +1081,13 @@ struct GgufEngineImpl {
     }
     use_paged_kv = (max_slots > 1) && (cfg.paged_kv_pool_tokens > 0 || plan.paged_kv_global_blocks > 0);
 
-    AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
-    AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
+    if (green_ctx.init(cfg.device)) {
+      compute_stream = green_ctx.compute_stream();
+      dma_stream = green_ctx.aux_stream();
+    } else {
+      AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
+      AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
+    }
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_x_ready, cudaEventDisableTiming));
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_embd_raw_copied, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
@@ -2707,6 +2721,96 @@ struct GgufEngineImpl {
     if (const char* dg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); dg && dg[0] == '1') {
       cuda_graph_disabled = true;
     }
+
+    // Configure optional SM-Level Single-Launch Persistent Megakernel FFN Decode (`VX_PERSISTENT_DECODE`)
+    persistent_decode_mode = 2;
+    persistent_decode_det = false;
+    if (const char* vm = std::getenv("VX_MODE"); vm && *vm) {
+      std::string ms;
+      for (const char* p = vm; *p; ++p) {
+        if (!std::isspace(static_cast<unsigned char>(*p))) {
+          ms.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+      }
+      if (ms == "reproducible" || ms == "exact") persistent_decode_det = true;
+    }
+    if (const char* pd = std::getenv("VX_PERSISTENT_DECODE"); pd && *pd) {
+      std::string ps;
+      for (const char* p = pd; *p; ++p) {
+        if (!std::isspace(static_cast<unsigned char>(*p))) {
+          ps.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+      }
+      if (ps == "0" || ps == "off" || ps == "false" || ps == "no") {
+        persistent_decode_mode = 0;
+      } else if (ps == "det" || ps == "deterministic") {
+        persistent_decode_mode = 1;
+        persistent_decode_det = true;
+      } else if (ps == "1" || ps == "on" || ps == "true" || ps == "force") {
+        persistent_decode_mode = 1;
+      } else if (ps == "auto") {
+        persistent_decode_mode = 2;
+      }
+    }
+    layer_can_persistent_ffn.assign(static_cast<size_t>(spec.n_layer), 0u);
+    if (persistent_decode_mode != 0 && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
+        spec.norm_kind == model::NormKind::RMSNorm &&
+        (spec.act == model::ActKind::SwiGLU || spec.act == model::ActKind::GeGLU) &&
+        ((spec.n_embd & 127) == 0) && max_n_ff > 0 && ((max_n_ff & 127) == 0)) {
+      const int cur_cc = kern::gpu::current_device_cc();
+      std::vector<axd::kern::persistent::PersistentFfnLayerDesc> h_pdescs(static_cast<size_t>(spec.n_layer));
+      bool any_persist = false;
+      for (int l = stage.l_begin; l < stage.l_end; ++l) {
+        const auto& ls = spec.layers[static_cast<size_t>(l)];
+        const auto& rt = layers[static_cast<size_t>(l)];
+        const bool is_atxq = vx::ggml_is_atxq(rt.ffn_type);
+        const bool is_vxq = vx::ggml_is_vxq2(rt.ffn_type);
+        if (!is_atxq && !is_vxq) continue;
+        const int tier_idx = is_atxq ? ::xq::atxq::tier_index(static_cast<int>(rt.ffn_type))
+                                     : ::xq::vxq::tier_index(static_cast<int>(rt.ffn_type));
+        const bool tier_ok = (persistent_decode_mode == 1) ||
+                             (persistent_decode_mode == 2 && cur_cc >= 80 && tier_idx >= 0 && tier_idx <= 5);
+        if (!tier_ok) continue;
+        if (!ls.has_post_ffn_norm && rt.d_layer_scalar == nullptr && rt.d_ffn_norm_bias == nullptr &&
+            rt.ffn_homog_gated && (rt.ffn_type == rt.ffn_down_type) &&
+            rt.n_vram == ls.n_ff && rt.n_vram > 0 && rt.n_dma == 0 && rt.n_cpu == 0 &&
+            ((rt.n_vram & 127) == 0) &&
+            rt.d_b_ffn_gate == nullptr && rt.d_b_ffn_up == nullptr && rt.d_b_ffn_down == nullptr &&
+            rt.gu_vram_is_sp && rt.down_vram_is_sp &&
+            rt.d_gu_vram_row_scales == nullptr && rt.d_down_vram_row_scales == nullptr &&
+            rt.d_gate_up_vram != nullptr && rt.d_down_vram != nullptr) {
+          axd::kern::persistent::PersistentFfnLayerDesc d{};
+          d.norm_w = rt.d_ffn_norm;
+          d.w_gate_up = rt.d_gate_up_vram;
+          d.w_down = rt.d_down_vram;
+          d.gate_scale2 = rt.gate_scale2;
+          d.up_scale2 = rt.up_scale2;
+          d.down_scale2 = rt.down_scale2;
+          d.rms_eps = spec.rms_eps;
+          h_pdescs[static_cast<size_t>(l)] = d;
+          layer_can_persistent_ffn[static_cast<size_t>(l)] = 1u;
+          any_persist = true;
+        }
+      }
+      if (any_persist) {
+        if (persistent_ws.allocate(spec.n_embd, max_n_ff, compute_stream, /*min_layer_slots=*/1) == cudaSuccess &&
+            cudaMalloc(&d_persistent_ffn_descs,
+                       h_pdescs.size() * sizeof(axd::kern::persistent::PersistentFfnLayerDesc)) == cudaSuccess) {
+          AXD_CU_CK(cudaMemcpyAsync(
+              d_persistent_ffn_descs, h_pdescs.data(),
+              h_pdescs.size() * sizeof(axd::kern::persistent::PersistentFfnLayerDesc),
+              cudaMemcpyHostToDevice, compute_stream));
+        } else {
+          (void)cudaGetLastError();
+          persistent_ws.release();
+          if (d_persistent_ffn_descs) {
+            (void)cudaFree(d_persistent_ffn_descs);
+            d_persistent_ffn_descs = nullptr;
+          }
+          std::fill(layer_can_persistent_ffn.begin(), layer_can_persistent_ffn.end(), 0u);
+        }
+      }
+    }
   }
 
   void clear_decode_graphs() {
@@ -2859,8 +2963,17 @@ struct GgufEngineImpl {
       kern::gpu::release_volta_splitk_scratch(cfg.device, compute_stream);
       kern::gpu::release_fitq_sp_scratch(compute_stream);
     }
-    cst(compute_stream);
-    cst(dma_stream);
+    persistent_ws.release();
+    cf(d_persistent_ffn_descs);
+    layer_can_persistent_ffn.clear();
+    if (green_ctx.initialized()) {
+      green_ctx.destroy();
+      compute_stream = nullptr;
+      dma_stream = nullptr;
+    } else {
+      cst(compute_stream);
+      cst(dma_stream);
+    }
   }
 
   ~GgufEngineImpl() {
@@ -4768,6 +4881,40 @@ struct GgufEngineImpl {
         bool ffn_pre_ada_fp8 = false;
         uint32_t expected_ready_tag = 0;
 
+        const bool layer_has_ple = has_ple && (rt.d_ple_gate != nullptr) && (rt.d_ple_proj != nullptr);
+        bool gpu_accum_initialized = false;
+        const bool fuse_down_res = !layer_has_ple && (rt.n_vram > 0) && (rt.n_dma == 0) && (!run_cpu_avx2) &&
+                                   (!(is_prefill_chunk && rt.n_cpu > 0)) &&
+                                   (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
+        const bool use_persistent_ffn =
+            (M == 1) && (!is_prefill_chunk) && (!prof_now) && is_rmsnorm && fuse_down_res &&
+            !rt.has_ffn_in_lora && !rt.has_ffn_dn_lora &&
+            (l >= 0 && l < static_cast<int>(layer_can_persistent_ffn.size()) &&
+             layer_can_persistent_ffn[static_cast<size_t>(l)] != 0u) &&
+            (d_persistent_ffn_descs != nullptr) && (persistent_ws.d_bar != nullptr);
+
+        if (use_persistent_ffn) {
+          if (!fuse_wo_res) {
+            pt0();
+            kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream>>>(
+                d_x, spec.n_embd, d_proj_tmp, spec.n_embd, nullptr, 0,
+                rt.d_post_attn_norm,
+                /*block_exit_scalar_ptr=*/nullptr,
+                spec.n_embd, post_eps, spec.norm_add_unit_offset);
+            pt1(8);  // PostNorm+Res
+          }
+          pt0();
+          axd::kern::persistent::PersistentDecodeConfig pcfg{};
+          pcfg.is_geglu = (spec.act == model::ActKind::GeGLU);
+          pcfg.add_unit_offset = spec.norm_add_unit_offset;
+          pcfg.deterministic_down = persistent_decode_det;
+          pcfg.sm_count_override = green_ctx.active() ? green_ctx.compute_sm_count() : 0;
+          AXD_CU_CK(axd::kern::persistent::launch_persistent_decode_ffn(
+              compute_stream, rt.ffn_type, d_persistent_ffn_descs + l, 1,
+              spec.n_embd, rt.n_vram, d_x, persistent_ws, pcfg));
+          pt1(12);  // Persistent FFN Megakernel
+          gpu_accum_initialized = true;
+        } else {
         // Fuse PostAttnNorm+Res + FFNNorm+Rot128 (or FFNNorm+FP16 cast for NVFP4!) into 1 L1-hot kernel launch.
         if (is_rmsnorm && !fuse_wo_res && ffn_fq && (spec.n_embd % 128 == 0) && !run_cpu_avx2) {
           pt0();
@@ -4890,11 +5037,6 @@ struct GgufEngineImpl {
           AXD_CU_CK(cudaEventRecord(ev_x_ready, compute_stream));
         }
 
-        const bool layer_has_ple = has_ple && (rt.d_ple_gate != nullptr) && (rt.d_ple_proj != nullptr);
-        bool gpu_accum_initialized = false;
-        const bool fuse_down_res = !layer_has_ple && (rt.n_vram > 0) && (rt.n_dma == 0) && (!run_cpu_avx2) &&
-                                   (!(is_prefill_chunk && rt.n_cpu > 0)) &&
-                                   (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
         if (rt.n_vram > 0) {
           if (prof_now && rt.ffn_homog_gated && !rt.has_ffn_in_lora && !rt.has_ffn_dn_lora) {
             const bool is_fq = is_trellis128_type(rt.ffn_type);
@@ -4987,6 +5129,7 @@ struct GgufEngineImpl {
           }
           gpu_accum_initialized = true;
         }
+        }  // !use_persistent_ffn
 
         if (rt.n_dma > 0) {
           AXD_CU_CK(cudaStreamWaitEvent(compute_stream, ev_dma_ready[pp], 0));

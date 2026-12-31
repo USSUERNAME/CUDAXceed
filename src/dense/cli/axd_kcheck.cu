@@ -32,6 +32,7 @@
 #include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_fitq2.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
+#include "kern/gpu_persistent_decode.cuh"
 #include "kern/gpu_xq_kv_v2.cuh"
 #include "kern/gpu_tp2_collective.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
@@ -9556,6 +9557,197 @@ int run_gpu_kcheck(int device) {
 #endif
 
   run_xq_v22_suite();
+
+  // Persistent Megakernel M=1 Quantized Decode (`ATXQ_T2` SwiGLU & `VXQ_T2` GeGLU + Green Context SM subset + replay)
+  {
+    const int H = 512;
+    const int I = 1024;
+    const int L = 2;
+    const int nb_H = H / 128;
+    const int nb_I = I / 128;
+    const float eps = 1e-6f;
+    struct PersistCase {
+      const char* name;
+      uint32_t gtype;
+      bool is_geglu;
+      bool add_unit;
+    };
+    const PersistCase cases[2] = {
+        {"ATXQ_T2 SwiGLU", static_cast<uint32_t>(vx::GgmlType::ATXQ_T2), false, false},
+        {"VXQ_T2 GeGLU+unit", static_cast<uint32_t>(vx::GgmlType::VXQ_T2), true, true},
+    };
+    std::mt19937 prng(20261231u);
+    std::normal_distribution<float> pnd(0.0f, 0.22f);
+    std::vector<float> h_x0(H);
+    for (float& v : h_x0) v = pnd(prng);
+
+    axd::kern::persistent::PersistentDecodeWorkspace ws;
+    const cudaError_t ws_err = ws.allocate(H, I, nullptr, /*min_layer_slots=*/4);
+    float* d_x_ref = nullptr;
+    float* d_x_det = nullptr;
+    float* d_x_fast = nullptr;
+    float* d_x_gc = nullptr;
+    float* d_x_rep = nullptr;
+    float* d_gate_ref = nullptr;
+    float* d_up_ref = nullptr;
+    kern::gpu::FitqAct128* d_xq_ref = nullptr;
+    (void)cudaMalloc(&d_x_ref, H * sizeof(float));
+    (void)cudaMalloc(&d_x_det, H * sizeof(float));
+    (void)cudaMalloc(&d_x_fast, H * sizeof(float));
+    (void)cudaMalloc(&d_x_gc, H * sizeof(float));
+    (void)cudaMalloc(&d_x_rep, H * sizeof(float));
+    (void)cudaMalloc(&d_gate_ref, I * sizeof(float));
+    (void)cudaMalloc(&d_up_ref, I * sizeof(float));
+    (void)cudaMalloc(&d_xq_ref, std::max(nb_H, nb_I) * sizeof(kern::gpu::FitqAct128));
+
+    for (const auto& tc : cases) {
+      const size_t rb_gu = vx::quant::row_bytes(tc.gtype, H);
+      const size_t rb_dn = vx::quant::row_bytes(tc.gtype, I);
+      std::vector<float*> d_nws(L, nullptr);
+      std::vector<uint8_t*> d_gus(L, nullptr);
+      std::vector<uint8_t*> d_dns(L, nullptr);
+      std::vector<axd::kern::persistent::PersistentFfnLayerDesc> h_descs(L);
+      bool enc_ok = (ws_err == cudaSuccess);
+
+      for (int l = 0; l < L; ++l) {
+        std::vector<float> h_nw(H);
+        for (float& v : h_nw) v = tc.add_unit ? (0.05f * pnd(prng)) : (1.0f + 0.05f * pnd(prng));
+        std::vector<float> h_wgu(static_cast<size_t>(2 * I) * H);
+        std::vector<float> h_wdn(static_cast<size_t>(H) * I);
+        for (float& v : h_wgu) v = 0.25f * pnd(prng);
+        for (float& v : h_wdn) v = 0.15f * pnd(prng);
+        std::vector<uint8_t> raw_gu(static_cast<size_t>(2 * I) * rb_gu);
+        std::vector<uint8_t> sp_gu(static_cast<size_t>(2 * I) * rb_gu);
+        std::vector<uint8_t> raw_dn(static_cast<size_t>(H) * rb_dn);
+        std::vector<uint8_t> sp_dn(static_cast<size_t>(H) * rb_dn);
+        double sq1 = 0.0, sq2 = 0.0;
+        if (xq_v22_encode_trellis128_f32(device, static_cast<int>(tc.gtype), h_wgu.data(),
+                                         (static_cast<int64_t>(2 * I) * H) / 128, raw_gu.data(), &sq1) != 0 ||
+            xq_v22_encode_trellis128_f32(device, static_cast<int>(tc.gtype), h_wdn.data(),
+                                         (static_cast<int64_t>(H) * I) / 128, raw_dn.data(), &sq2) != 0) {
+          enc_ok = false;
+        }
+        const std::pair<const uint8_t*, int> gu_one{raw_gu.data(), 2 * I};
+        const std::pair<const uint8_t*, int> dn_one{raw_dn.data(), H};
+        if (vx::ggml_is_vxq2(tc.gtype)) {
+          kern::xq_gpu::pack_vxq2_concat_qp(tc.gtype, std::span<const std::pair<const uint8_t*, int>>(&gu_one, 1), rb_gu, sp_gu.data(), nb_H);
+          kern::xq_gpu::pack_vxq2_concat_qp(tc.gtype, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1), rb_dn, sp_dn.data(), nb_I);
+        } else {
+          kern::xq_gpu::pack_atxq_concat_aligned(tc.gtype, std::span<const std::pair<const uint8_t*, int>>(&gu_one, 1), rb_gu, sp_gu.data(), nb_H);
+          kern::xq_gpu::pack_atxq_concat_aligned(tc.gtype, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1), rb_dn, sp_dn.data(), nb_I);
+        }
+        (void)cudaMalloc(&d_nws[l], H * sizeof(float));
+        (void)cudaMalloc(&d_gus[l], sp_gu.size());
+        (void)cudaMalloc(&d_dns[l], sp_dn.size());
+        (void)cudaMemcpy(d_nws[l], h_nw.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_gus[l], sp_gu.data(), sp_gu.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_dns[l], sp_dn.data(), sp_dn.size(), cudaMemcpyHostToDevice);
+        h_descs[l].norm_w = d_nws[l];
+        h_descs[l].w_gate_up = d_gus[l];
+        h_descs[l].w_down = d_dns[l];
+        h_descs[l].gate_scale2 = 1.0f;
+        h_descs[l].up_scale2 = 1.0f;
+        h_descs[l].down_scale2 = 1.0f;
+        h_descs[l].rms_eps = eps;
+      }
+
+      axd::kern::persistent::PersistentFfnLayerDesc* d_descs = nullptr;
+      (void)cudaMalloc(&d_descs, L * sizeof(axd::kern::persistent::PersistentFfnLayerDesc));
+      (void)cudaMemcpy(d_descs, h_descs.data(), L * sizeof(axd::kern::persistent::PersistentFfnLayerDesc), cudaMemcpyHostToDevice);
+
+      // Reference multi-kernel stack
+      (void)cudaMemcpy(d_x_ref, h_x0.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+      for (int l = 0; l < L; ++l) {
+        kern::gpu::launch_rmsnorm_and_fitq_act(
+            nullptr, d_x_ref, H, d_nws[l], H, 1, eps, tc.add_unit,
+            nullptr, H, nullptr, 0, d_xq_ref, nullptr, nullptr, nullptr, false);
+        kern::gpu::OutSeg4 gu_segs{};
+        gu_segs.y[0] = d_gate_ref; gu_segs.end_row[0] = I;     gu_segs.ldy[0] = I; gu_segs.scale[0] = 1.0f;
+        gu_segs.y[1] = d_up_ref;   gu_segs.end_row[1] = 2 * I; gu_segs.ldy[1] = I; gu_segs.scale[1] = 1.0f;
+        gu_segs.nseg = 2;
+        kern::gpu::launch_dense_linear_segs_cuda(
+            nullptr, tc.gtype, d_gus[l], rb_gu, 2 * I, H, nullptr, H, d_xq_ref, nullptr, nullptr,
+            1, gu_segs, false, false, true, nullptr, false, nullptr, 0, true, false, false);
+        kern::gpu::launch_glu_and_fitq_act(
+            nullptr, d_gate_ref, d_up_ref, 1, I, tc.is_geglu,
+            nullptr, d_xq_ref, nullptr, nullptr, nullptr, false, false);
+        kern::gpu::launch_dense_linear_cuda(
+            nullptr, tc.gtype, d_dns[l], rb_dn, H, I, nullptr, I, d_xq_ref, nullptr, nullptr,
+            1, d_x_ref, H, /*accumulate=*/true, false, true, nullptr, false, nullptr, 0, true, false, 1.0f, false, false, nullptr);
+      }
+
+      // Persistent launches: det=1, det=0, Green Context sm_count_override=4 (det=1), and replay without reset
+      axd::kern::persistent::PersistentDecodeConfig pcfg{};
+      pcfg.is_geglu = tc.is_geglu;
+      pcfg.add_unit_offset = tc.add_unit;
+
+      (void)cudaMemcpy(d_x_det, h_x0.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+      pcfg.deterministic_down = true;
+      pcfg.sm_count_override = 0;
+      const cudaError_t e_det = axd::kern::persistent::launch_persistent_decode_ffn(
+          nullptr, tc.gtype, d_descs, L, H, I, d_x_det, ws, pcfg);
+
+      (void)cudaMemcpy(d_x_fast, h_x0.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+      pcfg.deterministic_down = false;
+      pcfg.sm_count_override = 0;
+      const cudaError_t e_fast = axd::kern::persistent::launch_persistent_decode_ffn(
+          nullptr, tc.gtype, d_descs, L, H, I, d_x_fast, ws, pcfg);
+
+      (void)cudaMemcpy(d_x_gc, h_x0.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+      pcfg.deterministic_down = true;
+      pcfg.sm_count_override = 4;
+      const cudaError_t e_gc = axd::kern::persistent::launch_persistent_decode_ffn(
+          nullptr, tc.gtype, d_descs, L, H, I, d_x_gc, ws, pcfg);
+
+      (void)cudaMemcpy(d_x_rep, h_x0.data(), H * sizeof(float), cudaMemcpyHostToDevice);
+      pcfg.deterministic_down = true;
+      pcfg.sm_count_override = 0;
+      const cudaError_t e_rep = axd::kern::persistent::launch_persistent_decode_ffn(
+          nullptr, tc.gtype, d_descs, L, H, I, d_x_rep, ws, pcfg);
+
+      const cudaError_t e_sync = cudaDeviceSynchronize();
+      std::vector<float> h_ref(H), h_det(H), h_fast(H), h_gc(H), h_rep(H);
+      (void)cudaMemcpy(h_ref.data(), d_x_ref, H * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_det.data(), d_x_det, H * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_fast.data(), d_x_fast, H * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_gc.data(), d_x_gc, H * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_rep.data(), d_x_rep, H * sizeof(float), cudaMemcpyDeviceToHost);
+
+      auto max_diff = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        float mx = 0.0f;
+        for (int i = 0; i < H; ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+        return mx;
+      };
+      const double cos_det = cosine_similarity(h_ref, h_det);
+      const double cos_fast = cosine_similarity(h_ref, h_fast);
+      const float md_det = max_diff(h_ref, h_det);
+      const float md_gc = max_diff(h_det, h_gc);
+      const float md_rep = max_diff(h_det, h_rep);
+      const bool ok_p = enc_ok && e_det == cudaSuccess && e_fast == cudaSuccess &&
+                        e_gc == cudaSuccess && e_rep == cudaSuccess && e_sync == cudaSuccess &&
+                        cos_det > 0.99999 && cos_fast > 0.99999 && md_det < 5e-4f &&
+                        md_gc == 0.0f && md_rep == 0.0f;
+      if (!ok_p) ++failures;
+      std::printf(" [%s] Persistent Decode Megakernel (%s, L=%d): cos_det=%.7f cos_fast=%.7f max_diff=%.2e gc_sm4_diff=%.1e replay_diff=%.1e\n",
+                  ok_p ? "PASS" : "FAIL", tc.name, L, cos_det, cos_fast, md_det, md_gc, md_rep);
+
+      (void)cudaFree(d_descs);
+      for (int l = 0; l < L; ++l) {
+        (void)cudaFree(d_nws[l]);
+        (void)cudaFree(d_gus[l]);
+        (void)cudaFree(d_dns[l]);
+      }
+    }
+    ws.release();
+    (void)cudaFree(d_x_ref);
+    (void)cudaFree(d_x_det);
+    (void)cudaFree(d_x_fast);
+    (void)cudaFree(d_x_gc);
+    (void)cudaFree(d_x_rep);
+    (void)cudaFree(d_gate_ref);
+    (void)cudaFree(d_up_ref);
+    (void)cudaFree(d_xq_ref);
+  }
 
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);

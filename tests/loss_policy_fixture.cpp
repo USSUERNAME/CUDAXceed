@@ -79,8 +79,12 @@ int main() {
   {
     const auto it_r6 = std::find_if(reg.entries().begin(), reg.entries().end(),
                                     [](const kern::Entry& e) { return e.op == "s3_tail_depth_r6"; });
-    check(it_r6 != reg.entries().end(), "S3 registry contains verified 16 GB s3_tail_depth_r6");
-    check(it_r6->lossy == kern::Lossy::DefaultOn, "s3_tail_depth_r6 is verified DefaultOn");
+    check(it_r6 != reg.entries().end(), "S3 registry contains s3_tail_depth_r6");
+    check(it_r6->lossy == kern::Lossy::OptIn, "s3_tail_depth_r6 is OptIn to preserve draft-vs-root parity");
+    const auto it_ts = std::find_if(reg.entries().begin(), reg.entries().end(),
+                                    [](const kern::Entry& e) { return e.op == "s3_tail_skip"; });
+    check(it_ts != reg.entries().end(), "S3 registry contains s3_tail_skip");
+    check(it_ts->lossy == kern::Lossy::OptIn, "s3_tail_skip is OptIn so default mode drops 0 routed experts");
   }
   for (const char* op : {"s3_tail_depth","s3_union_cap","s3_mass_k"}) {
     const auto it = std::find_if(reg.entries().begin(), reg.entries().end(),

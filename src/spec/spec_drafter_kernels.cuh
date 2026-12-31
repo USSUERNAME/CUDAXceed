@@ -420,12 +420,14 @@
       return;
     }
 #endif
-    if (hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
+    const bool vtq_verify_block = quant::vtq::is_vtq(static_cast<int>(w.t_gu)) &&
+                                  E->cfg.card.cc_major == 7 && E->cfg.card.cc_minor == 0 && E->cfg.sel.verify;
+    if (!vtq_verify_block && hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
         (nl3 || E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const auto* dn_e = E->need("expert_down", w.t_down, rb);
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
-      if (!w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
+      if (!w.fitq_sp_gu && !w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         const bool allow_fused_gu_swiglu =
@@ -438,7 +440,8 @@
         ck();
         return;
       }
-      if (gpu::Engine::Impl::launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
+      if (!w.fitq_sp_gu &&
+          gpu::Engine::Impl::launch_hc3_gu_to_hbuf(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, C,
                                                    hc3_sc[cells ? 1 : 0], st, layer, all_vram)) {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");

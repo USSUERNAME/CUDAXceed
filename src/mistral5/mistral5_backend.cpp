@@ -676,6 +676,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.expert_residency = ei.expert_residency;
     info_.logprobs = true;
     info_.supports_ko_en_penalty = false;
+    info_.supports_lang_guard = false;
     switch (ei.kv_mode) {
       case KvMode::F16: info_.lossy.push_back("kv_fp16"); break;
       case KvMode::K32V16: info_.lossy.push_back("kv_k32"); break;
