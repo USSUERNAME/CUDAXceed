@@ -60,7 +60,8 @@
 
 | 验证目标 | 硬件 / 工具链 | 验证结果 |
 | :--- | :--- | :--- |
-| **4 领域逐行自审（Self-Audit）** | 全部 17 个改动文件（`+9,287 / -865` 行） | 修复 1 项 P0（`k_hxq_wgmma_fp8_sm90` 未声明步长）、3 项 P1（`axd_kcheck` Test 7e Path 0a 覆盖、`Fitq2ActScratch::ensure_mid_a8` 设备跟踪、Hopper WGMMA 预分配与回退错误传播）及 10 项 P2/P3 加固 |
+| **4 领域逐行自审（Self-Audit）** | 全部 17 个代码改动文件（`+9,287 / -865` 行） | 修复 1 项 P0（`k_hxq_wgmma_fp8_sm90` 未声明步长）、3 项 P1（`axd_kcheck` Test 7e Path 0a 覆盖、`Fitq2ActScratch::ensure_mid_a8` 设备跟踪、Hopper WGMMA 预分配与回退错误传播）及 10 项 P2/P3 加固 |
+| **Codex PR 评审门禁（`gpt-6.3-astra`）** | 只读 R1（`max`）→ R2（`high`），`origin/main..d1ae21b` | R1 定位 1 项 P1（`k_hxq_wgmma_s8_sm90` 非 TMA 回退路径的缩放步长未对齐）→ `d1ae21b` 修复（5 种 HXQ `sm_90a` 内核全 `0 B` 溢出）→ R2 **`# READY TO MERGE`（`P0=0 / P1=0`）** |
 | **Linux CUDA 12.9（`70;90a`，`-DVX_WERROR=ON`）** | `epyc-server` GCC 13 + CUDA 12.9 | 0 警告 / 0 错误；**`39/39` CTest 100% PASS**（含 `vx-audit-ptxas-spills`、`vx-kernel-stack-ratchet`、`vx-export-fork-selftest`） |
 | **6 架构 `ptxas -v` 与 `cuobjdump` 溢出审计** | `sm_70 / 75 / 80 / 86 / 89 / 90a` | `gpu_fitq2_moe.cu` 6/6 架构 **`0 bytes spill`**；Phase 2 全部新内核 **`LOCAL:0`** |
 | **实机 GPU 内核一致性（`kcheck`）** | `H100 80GB`（`sm_90a`）、`V100`（`sm_70`）、`RTX 3060`（`sm_86`） | `vx gpu-kcheck --synthetic` + `vx dense kcheck` 三大架构全部 **`0 failure(s)`** |

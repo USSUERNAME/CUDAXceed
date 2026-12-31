@@ -60,7 +60,8 @@
 
 | 검증 대상 | 하드웨어 / 툴체인 | 검증 결과 |
 | :--- | :--- | :--- |
-| **4-도메인 라인 단위 자가검수** | 전체 17개 수정 파일 (`+9,287 / -865`줄) | P0 1건(`k_hxq_wgmma_fp8_sm90` 미선언 스트라이드), P1 3건(`axd_kcheck` Test 7e Path 0a 커버리지, `Fitq2ActScratch::ensure_mid_a8` 디바이스 추적, Hopper WGMMA 선할당·폴백 오류 전파), P2/P3 하드닝 10건 전수 수정 |
+| **4-도메인 라인 단위 자가검수** | 전체 17개 코드 수정 파일 (`+9,287 / -865`줄) | P0 1건(`k_hxq_wgmma_fp8_sm90` 미선언 스트라이드), P1 3건(`axd_kcheck` Test 7e Path 0a 커버리지, `Fitq2ActScratch::ensure_mid_a8` 디바이스 추적, Hopper WGMMA 선할당·폴백 오류 전파), P2/P3 하드닝 10건 전수 수정 |
+| **Codex PR 리뷰 게이트 (`gpt-6.3-astra`)** | 읽기 전용 R1 (`max`) → R2 (`high`), `origin/main..d1ae21b` | R1 P1 1건(`k_hxq_wgmma_s8_sm90` 비-TMA 폴백 패딩 스케일 스트라이드) 포착 → `d1ae21b` 수정(`sm_90a` 5종 HXQ 커널 `0 B` 스필) → R2 **`# READY TO MERGE` (`P0=0 / P1=0`)** |
 | **Linux CUDA 12.9 (`70;90a`, `-DVX_WERROR=ON`)** | `epyc-server` GCC 13 + CUDA 12.9 | 경고 0 / 오류 0; **`39/39` CTest 100% PASS** (`vx-audit-ptxas-spills`, `vx-kernel-stack-ratchet`, `vx-export-fork-selftest` 포함) |
 | **6-아키텍처 `ptxas -v` · `cuobjdump` 스필 감사** | `sm_70 / 75 / 80 / 86 / 89 / 90a` | `gpu_fitq2_moe.cu` 6/6 아키텍처 **`0 bytes spill`**; Phase 2 신규 커널 전종 **`LOCAL:0`** |
 | **실장비 GPU 커널 정합성 (`kcheck`)** | `H100 80GB` (`sm_90a`), `V100` (`sm_70`), `RTX 3060` (`sm_86`) | `vx gpu-kcheck --synthetic` + `vx dense kcheck` 3대 아키텍처 모두 **`0 failure(s)`** |

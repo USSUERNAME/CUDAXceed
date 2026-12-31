@@ -60,7 +60,8 @@
 
 | Verification Target | Hardware / Toolchain | Verified Result |
 | :--- | :--- | :--- |
-| **4-Domain Line-by-Line Self-Audit** | All 17 modified files (`+9,287 / -865` lines) | Fixed 1 P0 (`k_hxq_wgmma_fp8_sm90` undeclared stride), 3 P1 (`axd_kcheck` Test 7e Path 0a coverage, `Fitq2ActScratch::ensure_mid_a8` device tracking, Hopper WGMMA pre-alloc & fallback error propagation), and 10 P2/P3 hardening items |
+| **4-Domain Line-by-Line Self-Audit** | All 17 modified code files (`+9,287 / -865` lines) | Fixed 1 P0 (`k_hxq_wgmma_fp8_sm90` undeclared stride), 3 P1 (`axd_kcheck` Test 7e Path 0a coverage, `Fitq2ActScratch::ensure_mid_a8` device tracking, Hopper WGMMA pre-alloc & fallback error propagation), and 10 P2/P3 hardening items |
+| **Codex PR Review Gate (`gpt-6.3-astra`)** | Read-only R1 (`max`) → R2 (`high`) on `origin/main..d1ae21b` | R1 caught 1 P1 (`k_hxq_wgmma_s8_sm90` non-TMA fallback padded scale stride); fixed in `d1ae21b` (`5/5` HXQ `sm_90a` kernels `0 B` spill) → R2 **`# READY TO MERGE` (`P0=0 / P1=0`)** |
 | **Linux CUDA 12.9 (`70;90a`, `-DVX_WERROR=ON`)** | `epyc-server` GCC 13 + CUDA 12.9 | 0 warnings / 0 errors; **`39/39` CTest 100% PASS** (`vx-audit-ptxas-spills`, `vx-kernel-stack-ratchet`, `vx-export-fork-selftest` incl.) |
 | **6-Arch `ptxas -v` & `cuobjdump` Spill Audit** | `sm_70 / 75 / 80 / 86 / 89 / 90a` | `gpu_fitq2_moe.cu` 6/6 archs **`0 bytes spill`**; all Phase 2 kernels **`LOCAL:0`** |
 | **Live GPU Kernel Parity (`kcheck`)** | `H100 80GB` (`sm_90a`), `V100` (`sm_70`), `RTX 3060` (`sm_86`) | `vx gpu-kcheck --synthetic` + `vx dense kcheck` **`0 failure(s)`** on all 3 architectures |

@@ -60,7 +60,8 @@
 
 | 検証対象 | ハードウェア / ツールチェーン | 検証結果 |
 | :--- | :--- | :--- |
-| **4 ドメイン行単位自己監査（Self-Audit）** | 全 17 変更ファイル（`+9,287 / -865` 行） | P0 1 件（`k_hxq_wgmma_fp8_sm90` 未宣言ストライド）、P1 3 件（`axd_kcheck` Test 7e Path 0a カバレッジ、`Fitq2ActScratch::ensure_mid_a8` デバイス追跡、Hopper WGMMA 先行確保・フォールバックエラー伝播）、P2/P3 ハードニング 10 件を全修正 |
+| **4 ドメイン行単位自己監査（Self-Audit）** | 全 17 コード変更ファイル（`+9,287 / -865` 行） | P0 1 件（`k_hxq_wgmma_fp8_sm90` 未宣言ストライド）、P1 3 件（`axd_kcheck` Test 7e Path 0a カバレッジ、`Fitq2ActScratch::ensure_mid_a8` デバイス追跡、Hopper WGMMA 先行確保・フォールバックエラー伝播）、P2/P3 ハードニング 10 件を全修正 |
+| **Codex PR レビューゲート（`gpt-6.3-astra`）** | 読み取り専用 R1（`max`）→ R2（`high`）、`origin/main..d1ae21b` | R1 で P1 1 件（`k_hxq_wgmma_s8_sm90` 非 TMA フォールバックのパディング済みスケールストライド不整合）を検出 → `d1ae21b` 修正（HXQ `sm_90a` 5 カーネル全 `0 B` スピル）→ R2 **`# READY TO MERGE`（`P0=0 / P1=0`）** |
 | **Linux CUDA 12.9（`70;90a`、`-DVX_WERROR=ON`）** | `epyc-server` GCC 13 + CUDA 12.9 | 警告 0 / エラー 0、**`39/39` CTest 100% PASS**（`vx-audit-ptxas-spills`・`vx-kernel-stack-ratchet`・`vx-export-fork-selftest` 含む） |
 | **6 アーキテクチャ `ptxas -v`・`cuobjdump` スピル監査** | `sm_70 / 75 / 80 / 86 / 89 / 90a` | `gpu_fitq2_moe.cu` 6/6 アーキテクチャ **`0 bytes spill`**、Phase 2 新規カーネル全種 **`LOCAL:0`** |
 | **実機 GPU カーネル整合性（`kcheck`）** | `H100 80GB`（`sm_90a`）・`V100`（`sm_70`）・`RTX 3060`（`sm_86`） | `vx gpu-kcheck --synthetic` + `vx dense kcheck` 全 3 アーキテクチャで **`0 failure(s)`** |
