@@ -1142,6 +1142,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
     }
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
+    if (options.count("ple-lock")) cfg.ple_lock = get("ple-lock", "1") != "0";
     if (options.count("mode")) {
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
       cfg.sel.mode = mp.mode;

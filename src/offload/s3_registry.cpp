@@ -184,8 +184,8 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "Opt-in HOBBIT mixed-precision Q4_0 shadow offload for low-weight tail expert misses"});
     reg.add(std::move(e));
   }
-  // tail skip (non-resident expert x rank >= 7/8): default-on in its window form at rank 8 (tail_skip=8;tail_mode=window;tail_where=any):
-  // bundle KL 0.767x budget, tasks 238/244, MC 318/400 vs 316/400. Exact mode leaves it out (Lossy), reproducible mode leaves the window form out.
+  // tail skip (non-resident expert x rank >= 7/8): OptIn (bundled into --mode fast, or explicit --opt-in tail-skip-r7).
+  // Kept off in --mode default (VoltaXceed#79) so default offloading drops 0 routed experts and preserves greedy T=0 quality.
   {
     Entry e;
     e.op = "s3_tail_skip";
@@ -198,10 +198,10 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.model = small;
     e.origin = Origin{"rule: Strata cold-expert tail skip (missing expert x rank >= 7)", "", "",
                       "MIT (c) 2026 Niko1221 and the Strata contributors (rule only, no code)", "rule"};
-    e.lossy = Lossy::DefaultOn;
+    e.lossy = Lossy::OptIn;
     e.feature = "tail-skip-r7";
     e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0556, 0.0, false,
-                                 "28-segment evaluation q2_r7 (SSD-only set x rank >= 7) KL 0.0556; window r8 default inside the verified bundle (0.767x budget, tasks 238/244)"});
+                                 "28-segment evaluation q2_r7 (SSD-only set x rank >= 7) KL 0.0556; OptIn (--mode fast or --opt-in tail-skip-r7) to keep default mode 0-drop"});
     reg.add(std::move(e));
   }
   // tail_vram (drop VRAM-resident cells when every row of the window routes the expert at rank >= tail_rank):
@@ -286,10 +286,9 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, c.kl, 0.0, false, c.note});
     reg.add(std::move(e));
   }
-  // Verified 16 GB MissServer/MissDesktop default-on depth skip (tail_depth=1;tail_depth_rank=6;tail_depth_vram_rank=-1):
-  // Gold spec 28-segment evaluation KL 0.07400 (0.976x 0.0758 budget), pooled 554/644 (tasks 236/244, MC 318/400, p=1.000),
-  // 16 GB ABAB +4.83% (4/4 pairs). Restricted to 13..20 GiB non-tier miss regime with 0.15 <= fv < 0.38;
-  // off on GpuDom (0.1645 > 0.04384) and S5 Tier (0.1201 > 0.0758).
+  // Depth-asymmetric skip (tail_depth=1;tail_depth_rank=6;tail_depth_vram_rank=-1): drops rank >= 6 ONLY on speculative
+  // depth >= 1 rows, breaking draft-vs-root parity and risking early EOS / nondeterminism at T=0 (VoltaXceed#79).
+  // Demoted from DefaultOn to OptIn (--opt-in tail-depth-r6).
   {
     Entry e;
     e.op = "s3_tail_depth_r6";
@@ -301,11 +300,11 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
     e.default_mode_only = true;
     e.bit_class = 0;
     e.model = small;
-    e.origin = Origin{"r>=6 non-resident depth>=1 skip (verified 16 GB MissServer/MissDesktop default-on, 13..20 GiB, 0.15<=fv<0.38)", "", "", "MIT (VoltaXceed)", "rule, original implementation"};
-    e.lossy = Lossy::DefaultOn;
+    e.origin = Origin{"r>=6 non-resident depth>=1 skip (opt-in via --opt-in tail-depth-r6; demoted from DefaultOn to preserve draft-vs-root parity)", "", "", "MIT (VoltaXceed)", "rule, original implementation"};
+    e.lossy = Lossy::OptIn;
     e.feature = "tail-depth-r6";
     e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0740, 0.0, false,
-                                 "Confirmed 16 GB MissServer/MissDesktop default-on (13..20 GiB, 0.15<=fv<0.38, d>=1, rank>=6, vram=-1): Gold KL 0.07400 (0.976x budget), 554/644 (p=1.000), ABAB +4.83% (4/4)"});
+                                 "OptIn (--opt-in tail-depth-r6): 13..20 GiB, 0.15<=fv<0.38, d>=1, rank>=6, vram=-1; Gold KL 0.07400; demoted from DefaultOn to prevent draft-vs-root divergence (VoltaXceed#79)"});
     reg.add(std::move(e));
   }
   // Speculative/routing opt-in levers: measured and kept OptIn (off unless explicitly named in --opt-in).

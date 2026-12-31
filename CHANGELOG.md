@@ -6,6 +6,81 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.2.0] - 2026-12-31 — CUDA 12.5+ Green Contexts SM Partitioning, Persistent `ATXQ`/`VXQ` Decode Megakernel, `CpuLane` Generation Cache (`VoltaXceed#77`) & Real-Silicon Fixes (`#37`, `VoltaXceed#78–#82`)
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.2.0.md](docs/RELEASE_NOTES_v1.2.0.md)** ([한국어](docs/RELEASE_NOTES_v1.2.0.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.2.0.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.2.0.ja.md))
+
+### English
+
+- **CUDA 12.5+ Green Contexts SM Partitioning (`src/gpu/green_ctx.cuh`, `tests/green_ctx_fixture.cu`, `ds41_expert_pool.cu`, `hybrid_engine.cu`)**:
+  - Clean-room dynamic Driver API wrapper (`cudaGetDriverEntryPointByVersion`, zero `libcuda.so` / `nvcuda.dll` static imports, minimum driver `12050` / CUDA 12.5+) with automatic fail-safe fallback to standard non-blocking streams on older drivers or unsupported GPUs (`VX_GREEN_CTX=0|1|auto`, `VX_GREEN_CTX_AUX_SMS`).
+  - Verified on `RTX 3060` (`sm_86`, 28 SMs, driver 13.3, CUDA 12.9 runtime): `0` overlapping SMs across `24+4`, `22+6`, and `20+8` splits (`%smid`), cutting aux-kernel latency under saturating compute (15 trials, `24+4` SMs) from `p50=11.721 ms / p95=12.079 ms` to **`p50=0.055 ms / p95=0.116 ms` (`212.0×` p50 / `104.5×` p95)**.
+- **SM-Level Single-Launch Persistent Megakernel for `M=1` VRAM-Resident `ATXQ`/`VXQ` FFN Decode (`src/dense/kern/gpu_persistent_decode.cuh`, `tests/persistent_decode_bench.cu`, `hybrid_engine.cu`, `axd_kcheck.cu`)**:
+  - Clean-room persistent decode megakernel (`VX_PERSISTENT_DECODE=auto|1|det|0`) with acquire-release device atomics (`atom.acq_rel.gpu.global.add.u32`), `--mode reproducible` / `EngineConfig::deterministic` support, Green Context SM-subset interop, `0 B` spill across `sm_70`/`sm_86`/`sm_90a`, and `0 failure(s)` in `vx dense kcheck` (`gc_sm4_diff=0.0`, `replay_diff=0.0`).
+- **Upstreamed `VoltaXceed` PR `#77` (`CpuLane` Worker-Private Generation Cache) + 2 Concurrency Fixes (`src/offload/cpu_lane.{h,cpp}`, `tests/cpu_lane_cache_fixture.cpp`)**:
+  - Ported worker-private generation-cached `xbuf`/`e2` offload path, fixed P0 `w->xbuf_gen` invalidation on `try_dq()` reuse and P1 `stop()/start()` generation reset (`50/50` multi-thread stress PASS).
+- **Real-Silicon Multi-GPU, Volta `sm_70`, Offload & `vx serve` Fixes (`CUDAXceed #37`, `VoltaXceed #78–#82`)**:
+  - **`#37`**: Fixed TP=2 `--max-slots >= 2` GPU sampler lifecycle, slot-indexed sliding-window KV commits (`swa_slot_id`), batch tree routing, `prefill_slot > 0` tap capture, DFlash attention positions, and idle SWA prefix retention across `release_slot_kv()`.
+  - **`#78`**: Restored Volta `sm_70` canonical VTQ HC3 + `vtq_direct` fused route-prep path (avoiding 64-bit mask shift overflow for canonical VTQ IDs `64..69`), hoisted `VtqWarpCb` out of the K-loop, restored `VX_TP_HOST_FP16=auto` symmetric FP16 host-mailbox reduction in Default mode (FP32 in Exact/Reproducible/verify), and restored `H=2048` DFlash-2 `gamma`/`gamma_relax` defaults.
+  - **`#79`**: Demoted `s3_tail_skip` (`tail-skip-r7`), `s3_tail_depth_r6`, and `shadow_tail` to OptIn so `--mode default` drops 0 routed experts and preserves draft-vs-root parity (auto-bundling `tail-skip-r7` into `--mode fast` and S5 window-tail opt-ins while honoring explicit `--disable`), and safely clamped `--mtp-resident > n_expert`.
+  - **`#80`**: Guarded auto MTP LRU against `VX_MMAP_OFFLOAD=auto` RAM-headroom cascades and kept compact `<= 2.0 GB` MTP expert tables fully VRAM-resident (`E/E`) on `>= 15 GB` cards with headroom, with dedicated `MTP residency:` startup reporting.
+  - **`#81`**: Added Linux `MappedFile::lock_range()` (`mlock()`) controlled via `--ple-lock` / `VX_PLE_LOCK=1` (CLI overrides env via `std::optional<bool>`), wired `--ple-direct` / `--ple-map` / `--ple-lock` through `vx` and `vx-prefill`, and added structured PLE mode/fallback logging.
+  - **`#82`**: Restored workload-aware auto prefill chunk sizing for `mistral5/vtq_mod`, forwarded `--chunk <rows>` through `vx serve`, unlocked native `--lora` / `--lang-guard` on `vtq_mod`, and warned instead of failing on `--lang-guard auto` / `--lang-profile` for primary `mistral5`/`gemma4` (keeping `force` / `--ban-mask` fail-closed).
+
+### 한국어
+
+- **CUDA 12.5+ Green Contexts SM 파티셔닝 (`src/gpu/green_ctx.cuh`, `tests/green_ctx_fixture.cu`, `ds41_expert_pool.cu`, `hybrid_engine.cu`)**:
+  - `libcuda.so` / `nvcuda.dll` 정적 링크 없이 `cudaGetDriverEntryPointByVersion`으로 동적 해석하는 클린룸 Driver API 래퍼(최소 드라이버 `12050` / CUDA 12.5+, 미지원 환경 자동 표준 스트림 폴백, `VX_GREEN_CTX=0|1|auto`, `VX_GREEN_CTX_AUX_SMS`)를 추가했습니다.
+  - `RTX 3060`(`sm_86`, 28 SMs, 드라이버 13.3, CUDA 12.9 런타임) 실측에서 `24+4`/`22+6`/`20+8` 분할 하드웨어 `%smid` 중첩 `0`을 검증했고, 포화 컴퓨트 하 보조 커널 지연(15회, `24+4` SMs)을 `p50=11.721 ms / p95=12.079 ms`에서 **`p50=0.055 ms / p95=0.116 ms`(`p50 212.0×` / `p95 104.5×`)**로 단축했습니다.
+- **`M=1` VRAM 상주 `ATXQ`/`VXQ` FFN 디코드용 SM 단위 단일 런치 Persistent 메가커널 (`src/dense/kern/gpu_persistent_decode.cuh`, `tests/persistent_decode_bench.cu`, `hybrid_engine.cu`, `axd_kcheck.cu`)**:
+  - acquire-release 디바이스 아토믹(`atom.acq_rel.gpu.global.add.u32`), `--mode reproducible` / `EngineConfig::deterministic` 및 Green Context SM 서브셋 호환을 갖춘 클린룸 Persistent 디코드 메가커널(`VX_PERSISTENT_DECODE=auto|1|det|0`)을 추가했습니다(`sm_70`/`sm_86`/`sm_90a` `0 B` 스필, `vx dense kcheck` 실패 `0`건, `gc_sm4_diff=0.0`, `replay_diff=0.0`).
+- **`VoltaXceed` PR `#77` 업스트림 통합 (`CpuLane` 워커 전용 세대 캐시) + 동시성 수정 2건 (`src/offload/cpu_lane.{h,cpp}`, `tests/cpu_lane_cache_fixture.cpp`)**:
+  - 워커 전용 세대 캐시 `xbuf`/`e2` 오프로드 경로를 이식하고 `try_dq()` 재사용 시 `w->xbuf_gen` 무효화(P0)와 `stop()/start()` 세대 초기화(P1) 결함을 함께 수정했습니다(`50/50` 멀티스레드 스트레스 PASS).
+- **실기 멀티 GPU · Volta `sm_70` · 오프로드 · `vx serve` 수정 (`CUDAXceed #37`, `VoltaXceed #78–#82`)**:
+  - **`#37`**: TP=2 `--max-slots >= 2` GPU 샘플러 생명주기, 슬롯 인덱스 기반 SWA KV 커밋(`swa_slot_id`), 배치 트리 라우팅, `prefill_slot > 0` 탭 캡처, DFlash 어텐션 위치 및 `release_slot_kv()` 이후 유휴 SWA 프리픽스 보존 수정.
+  - **`#78`**: Volta `sm_70` 정규 VTQ HC3 + `vtq_direct` 융합 route-prep 경로 복구(정규 VTQ ID `64..69` 64비트 마스크 시프트 오버플로 해소), `VtqWarpCb` K-루프 외부 호이스팅, Default 모드 `VX_TP_HOST_FP16=auto` 대칭 FP16 호스트 메일박스 리덕션(Exact/Reproducible/verify FP32 유지) 및 `H=2048` DFlash-2 `gamma`/`gamma_relax` 기본값 복원.
+  - **`#79`**: `s3_tail_skip`(`tail-skip-r7`), `s3_tail_depth_r6`, `shadow_tail`을 OptIn으로 하향해 `--mode default` 0-드롭 및 draft-root 정합성 보장(`--mode fast` 및 S5 window-tail opt-in에 명시적 `--disable`을 존중해 `tail-skip-r7` 자동 번들), `--mtp-resident > n_expert` 경고 후 안전 클램핑.
+  - **`#80`**: 자동 MTP LRU의 `VX_MMAP_OFFLOAD=auto` RAM 여유 침범을 가드하고, `>= 15 GB` 카드 여유 시 `<= 2.0 GB` MTP 전문가 테이블 전량(`E/E`) VRAM 상주 유지 및 `MTP residency:` 시작 리포트 추가.
+  - **`#81`**: Linux `MappedFile::lock_range()`(`mlock()`) 및 `--ple-lock` / `VX_PLE_LOCK=1`(CLI 우선, `std::optional<bool>`), `vx`·`vx-prefill` `--ple-direct`/`--ple-map`/`--ple-lock` 배선 및 구조화된 PLE 모드/폴백 로깅 추가.
+  - **`#82`**: `mistral5/vtq_mod` 워크로드 인식 자동 프리필 청크 사이징 복원, `vx serve --chunk <rows>` 전달, `vtq_mod` 네이티브 `--lora`/`--lang-guard` 활성화, 기본 `mistral5`/`gemma4` `--lang-guard auto` / `--lang-profile` 경고 강등(`force`/`--ban-mask`는 fail-closed 유지).
+
+### 简体中文
+
+- **CUDA 12.5+ Green Contexts SM 分区（`src/gpu/green_ctx.cuh`、`tests/green_ctx_fixture.cu`、`ds41_expert_pool.cu`、`hybrid_engine.cu`）**：
+  - 新增纯净室动态 Driver API 封装（基于 `cudaGetDriverEntryPointByVersion`，零 `libcuda.so` / `nvcuda.dll` 静态导入，最低驱动 `12050` / CUDA 12.5+），在旧驱动或不支持的 GPU 上自动回退至标准 non-blocking stream（`VX_GREEN_CTX=0|1|auto`、`VX_GREEN_CTX_AUX_SMS`）。
+  - 在 `RTX 3060`（`sm_86`、28 SMs、驱动 13.3、CUDA 12.9 运行时）实测验证 `24+4`/`22+6`/`20+8` 分区 `%smid` 重叠数为 `0`，满载计算下辅助核延迟（15 次、`24+4` SMs）从 `p50=11.721 ms / p95=12.079 ms` 降至 **`p50=0.055 ms / p95=0.116 ms`（`p50 212.0×` / `p95 104.5×`）**。
+- **面向 `M=1` 显存常驻 `ATXQ`/`VXQ` FFN 解码的 SM 级单次启动 Persistent Megakernel（`src/dense/kern/gpu_persistent_decode.cuh`、`tests/persistent_decode_bench.cu`、`hybrid_engine.cu`、`axd_kcheck.cu`）**：
+  - 新增纯净室持久化解码巨核（`VX_PERSISTENT_DECODE=auto|1|det|0`），采用 acquire-release 设备原子操作（`atom.acq_rel.gpu.global.add.u32`），支持 `--mode reproducible` / `EngineConfig::deterministic` 及 Green Context SM 子集互操作（`sm_70`/`sm_86`/`sm_90a` `0 B` 溢出，`vx dense kcheck` 0 失败，`gc_sm4_diff=0.0`、`replay_diff=0.0`）。
+- **合入 `VoltaXceed` PR `#77`（`CpuLane` 工作线程私有代际缓存）并修复 2 项并发缺陷（`src/offload/cpu_lane.{h,cpp}`、`tests/cpu_lane_cache_fixture.cpp`）**：
+  - 移植工作线程私有代际缓存 `xbuf`/`e2` 卸载路径，修复 `try_dq()` 复用时 `w->xbuf_gen` 失效（P0）与 `stop()/start()` 代际重置（P1）（`50/50` 多线程压测通过）。
+- **实机多卡、Volta `sm_70`、卸载与 `vx serve` 修复（`CUDAXceed #37`、`VoltaXceed #78–#82`）**：
+  - **`#37`**：修复 TP=2 `--max-slots >= 2` GPU 采样器生命周期、按槽位索引 SWA KV 提交（`swa_slot_id`）、批处理树路由、`prefill_slot > 0` tap 捕获、DFlash 注意力位置及 `release_slot_kv()` 后的空闲 SWA 前缀保留。
+  - **`#78`**：恢复 Volta `sm_70` 规范 VTQ HC3 + `vtq_direct` 融合 route-prep 路径（规避规范 VTQ ID `64..69` 64 位掩码移位溢出），将 `VtqWarpCb` 移出 K 循环，恢复默认模式 `VX_TP_HOST_FP16=auto` 对称 FP16 主机邮箱归约（Exact/Reproducible/verify 保持 FP32）及 `H=2048` DFlash-2 `gamma`/`gamma_relax` 默认值。
+  - **`#79`**：将 `s3_tail_skip`（`tail-skip-r7`）、`s3_tail_depth_r6`、`shadow_tail` 下调为 OptIn，保证 `--mode default` 0 路由专家丢弃与草稿/主模型一致性（`--mode fast` 及 S5 window-tail opt-in 自动附带 `tail-skip-r7` 并遵循显式 `--disable`），并对 `--mtp-resident > n_expert` 警告钳制。
+  - **`#80`**：保护自动 MTP LRU 不挤压 `VX_MMAP_OFFLOAD=auto` 内存余量，在 `>= 15 GB` 显存且余量充足时保持 `<= 2.0 GB` MTP 专家表全量常驻（`E/E`），并输出 `MTP residency:` 启动报告。
+  - **`#81`**：新增 Linux `MappedFile::lock_range()`（`mlock()`）与 `--ple-lock` / `VX_PLE_LOCK=1`（通过 `std::optional<bool>` 确保 CLI 优先于环境变量），打通 `vx`/`vx-prefill` 的 `--ple-direct`/`--ple-map`/`--ple-lock` 及结构化 PLE 模式与回退日志。
+  - **`#82`**：恢复 `mistral5/vtq_mod` 工作负载感知自动预填充分块，打通 `vx serve --chunk <rows>`，开放 `vtq_mod` 原生 `--lora`/`--lang-guard`，并将主 `mistral5`/`gemma4` 后端的 `--lang-guard auto`/`--lang-profile` 改为告警降级（`force`/`--ban-mask` 保持 fail-closed）。
+
+### 日本語
+
+- **CUDA 12.5+ Green Contexts SM パーティショニング（`src/gpu/green_ctx.cuh`、`tests/green_ctx_fixture.cu`、`ds41_expert_pool.cu`、`hybrid_engine.cu`）**：
+  - `libcuda.so` / `nvcuda.dll` への静的依存なしで `cudaGetDriverEntryPointByVersion` により動的解決するクリーンルーム Driver API ラッパー（最小ドライバ `12050` / CUDA 12.5+、非対応環境は標準ストリームへ安全フォールバック、`VX_GREEN_CTX=0|1|auto`、`VX_GREEN_CTX_AUX_SMS`）を追加しました。
+  - `RTX 3060`（`sm_86`、28 SMs、ドライバ 13.3、CUDA 12.9 ランタイム）実測で `24+4`/`22+6`/`20+8` 分割のハードウェア `%smid` 重複 `0` を確認し、飽和コンピュート下の補助カーネル遅延（15 回、`24+4` SMs）を `p50=11.721 ms / p95=12.079 ms` から **`p50=0.055 ms / p95=0.116 ms`（`p50 212.0×` / `p95 104.5×`）** へ短縮しました。
+- **`M=1` VRAM 常駐 `ATXQ`/`VXQ` FFN デコード向け SM 単位単一起動 Persistent メガカーネル（`src/dense/kern/gpu_persistent_decode.cuh`、`tests/persistent_decode_bench.cu`、`hybrid_engine.cu`、`axd_kcheck.cu`）**：
+  - acquire-release デバイスアトミック（`atom.acq_rel.gpu.global.add.u32`）、`--mode reproducible` / `EngineConfig::deterministic`、Green Context SM サブセット連携を備えたクリーンルーム Persistent デコードメガカーネル（`VX_PERSISTENT_DECODE=auto|1|det|0`）を追加しました（`sm_70`/`sm_86`/`sm_90a` `0 B` スピル、`vx dense kcheck` 失敗 `0` 件、`gc_sm4_diff=0.0`、`replay_diff=0.0`）。
+- **`VoltaXceed` PR `#77` アップストリーム統合（`CpuLane` ワーカー専用世代キャッシュ）＋ 並行性修正 2 件（`src/offload/cpu_lane.{h,cpp}`、`tests/cpu_lane_cache_fixture.cpp`）**：
+  - ワーカー専用世代キャッシュ `xbuf`/`e2` オフロード経路を移植し、`try_dq()` 再利用時の `w->xbuf_gen` 無効化（P0）と `stop()/start()` 時の世代リセット（P1）を修正しました（`50/50` マルチスレッドストレステスト PASS）。
+- **実機マルチ GPU・Volta `sm_70`・オフロード・`vx serve` 修正（`CUDAXceed #37`、`VoltaXceed #78–#82`）**：
+  - **`#37`**：TP=2 `--max-slots >= 2` の GPU サンプラーライフサイクル、スロット索引付き SWA KV コミット（`swa_slot_id`）、バッチツリールーティング、`prefill_slot > 0` タップ取得、DFlash アテンション位置、`release_slot_kv()` 後のアイドル SWA プレフィックス保持を修正。
+  - **`#78`**：Volta `sm_70` 正規 VTQ HC3 + `vtq_direct` 融合 route-prep 経路を復旧（正規 VTQ ID `64..69` の 64 ビットマスクシフト溢れ解消）、`VtqWarpCb` の K ループ外ホイスト、Default モードの `VX_TP_HOST_FP16=auto` 対称 FP16 ホストメールボックスリダクション（Exact/Reproducible/verify は FP32 維持）、および `H=2048` DFlash-2 `gamma`/`gamma_relax` 既定値を復元。
+  - **`#79`**：`s3_tail_skip`（`tail-skip-r7`）、`s3_tail_depth_r6`、`shadow_tail` を OptIn に降格して `--mode default` の 0 ドロップとドラフト対ルート整合性を保証（`--mode fast` と S5 window-tail opt-in では明示的 `--disable` を尊重しつつ `tail-skip-r7` を自動バンドル）、`--mtp-resident > n_expert` を警告付きで安全クランプ。
+  - **`#80`**：自動 MTP LRU が `VX_MMAP_OFFLOAD=auto` の RAM 余裕を圧迫しないようガードし、`>= 15 GB` GPU に余裕がある場合は `<= 2.0 GB` MTP エキスパート表を全量（`E/E`）VRAM 常駐として起動レポートに `MTP residency:` 行を追加。
+  - **`#81`**：Linux `MappedFile::lock_range()`（`mlock()`）および `--ple-lock` / `VX_PLE_LOCK=1`（`std::optional<bool>` で CLI 優先）を追加し、`vx`・`vx-prefill` へ `--ple-direct`/`--ple-map`/`--ple-lock` と構造化 PLE モード／フォールバックログを配線。
+  - **`#82`**：`mistral5/vtq_mod` のワークロード認識自動プリフィルチャンク設定を復旧、`vx serve --chunk <rows>` 伝播を追加、`vtq_mod` ネイティブ `--lora`/`--lang-guard` を有効化し、プライマリ `mistral5`/`gemma4` の `--lang-guard auto`/`--lang-profile` は警告付き無効化（`force`/`--ban-mask` は fail-closed 維持）に変更。
+
+---
+
 ## [1.1.3] - 2026-12-31 — Multi-Arch Dedicated Quantization Roofline (`VXQ` / `ATXQ` / `TXQ` / `HXQ` / `XQ-KV v2` / `FITQ 2.0 MoE`) across Volta, Ampere & Hopper (`sm_70` / `sm_86` / `sm_90a`)
 
 > Full 4-language release notes:

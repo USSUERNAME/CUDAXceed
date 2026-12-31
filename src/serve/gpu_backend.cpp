@@ -356,6 +356,9 @@ class GpuBackend final : public Backend {
       c.ple_direct = on;
       c.ple_direct_mode = on ? 1 : 0;
     }
+    if (eff_opts.count("ple-lock")) {
+      c.ple_lock = get(eff_opts, "ple-lock", "1") != "0";
+    }
     c.ple_io_threads = parse_strict_int(get(eff_opts, "ple-qd", "16"), "--ple-qd");
     if (c.ple_io_threads < 1) fail("--ple-qd {}: expected >= 1", c.ple_io_threads);
     c.allow_hdd = get(eff_opts, "allow-hdd", "0") != "0";

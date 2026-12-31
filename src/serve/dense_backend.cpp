@@ -196,6 +196,8 @@ class DenseBackend final : public Backend {
     ecfg.max_slots = eng_slots;
     ecfg.cpu_threads = parse_int_opt(opt, "threads", 0);
     ecfg.exact_fp32_fitq = exact_mode;
+    ecfg.deterministic = exact_mode || (mode_preset.mode == kern::Mode::Reproducible) ||
+                         (has_opt(opt, "reproducible") && get_opt(opt, "reproducible", "1") != "0");
     ecfg.kv_fp4 = kv_fp4;
     ecfg.kv_int8_override = kv_fp4 ? 0 : (kv_int8 ? 1 : 0);
 

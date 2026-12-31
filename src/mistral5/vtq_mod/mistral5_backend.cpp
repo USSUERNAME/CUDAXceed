@@ -3146,6 +3146,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     c.prefill_chunk = cli::parse_strict_int(get_opt(norm, "chunk"), "--chunk");
     if (c.prefill_chunk < 1) fail("mistral5: --chunk {}: expected >= 1", c.prefill_chunk);
     c.prefill_chunk = std::clamp(c.prefill_chunk, 64, 4096);
+    c.prefill_chunk_explicit = true;
   }
   if (has_opt(norm, "expert-vram-gb")) {
     c.expert_vram_gb = cli::parse_strict_double(get_opt(norm, "expert-vram-gb"), "--expert-vram-gb");

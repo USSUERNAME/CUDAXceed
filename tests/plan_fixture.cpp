@@ -958,9 +958,11 @@ int main(int argc, char** argv) {
               e_act_ex && e_act_ex->impl == "fp32" &&
               (!e_act_dis || e_act_dis->impl == "fp32"),
               "moe_cpu_act must default to cpu-act-q8 in Default mode, fp32 in Exact mode, and honor --disable cpu-act-q8");
-        check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) != nullptr &&
-              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr,
-              "s3_tail_depth_r6 must be DefaultOn in Default mode and excluded in Exact mode");
+        check(reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_ex) == nullptr,
+              "s3_tail_depth_r6 and s3_tail_skip must be OptIn (off in Default without opt-in and excluded in Exact)");
         check(reg.find("s3_layer_topk", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
               reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
               reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr &&
@@ -970,9 +972,11 @@ int main(int argc, char** argv) {
               reg.find("s3_tail_skip_aggr", vx::kern::kAnyFormat, 1, v100, sel_d) == nullptr,
               "lossy OptIn entries must remain off unless opted in");
         vx::kern::Selection sel_opt_tv = sel_d;
-        sel_opt_tv.opt_in = {"tail-vram", "tail-depth", "q2-live-spec", "late-join", "tail-defer", "tail-skip-aggr"};
+        sel_opt_tv.opt_in = {"tail-vram", "tail-depth", "tail-depth-r6", "tail-skip-r7", "q2-live-spec", "late-join", "tail-defer", "tail-skip-aggr"};
         check(reg.find("s3_tail_vram", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_tail_depth", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_depth_r6", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
+              reg.find("s3_tail_skip", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_q2_live_spec", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_late_join", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
               reg.find("s3_tail_defer", vx::kern::kAnyFormat, 1, v100, sel_opt_tv) != nullptr &&
@@ -8206,14 +8210,26 @@ int main(int argc, char** argv) {
         const auto sel_def = vx::serve::build_serve_selection({});
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lora", "adapter.gguf"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --lora");
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-guard", "auto"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-guard");
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-profile", "en"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-profile");
+        // Issue #82: primary mistral5 (is_vtq_mod=false) degrades --lang-guard auto / --lang-profile gracefully
+        // with a warning, while keeping --lang-guard force / --ban-mask / --ko-en-penalty fail-closed.
+        vx::plan::validate_mistral5_cli_opts({{"lang-guard", "auto"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"lang-profile", "en"}}, sel_def);
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"lang-guard", "force"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --lang-guard force");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ban-mask", "b.txt"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --ban-mask");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:3.0"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --ko-en-penalty force:3.0");
+        // Issue #82: vtq_mod Mistral 5 backend natively supports --lora, --lang-guard, --lang-profile, --ban-mask, --ko-en-penalty.
+        vx::plan::validate_mistral5_cli_opts(
+            {{"lora", "adapter.gguf"}, {"lang-guard", "force"}, {"lang-profile", "en"},
+             {"ban-mask", "b.txt"}, {"ko-en-penalty", "force:3.0"}},
+            sel_def, /*is_vtq_mod=*/true);
+        // Issue #82: Gemma 4 degrades --lang-guard auto / --lang-profile gracefully while rejecting force / ban-mask.
+        vx::plan::validate_gemma4_cli_opts({{"lang-guard", "auto"}}, sel_def);
+        vx::plan::validate_gemma4_cli_opts({{"lang-profile", "en"}}, sel_def);
+        expect_throws([&] { vx::plan::validate_gemma4_cli_opts({{"lang-guard", "force"}}, sel_def); },
+                      "PASS 59: validate_gemma4_cli_opts rejects active --lang-guard force");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"kv", "i8"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects --kv i8 without --opt-in kv_int8");
         const auto sel_i8 = vx::serve::build_serve_selection({{"opt-in", "kv_int8"}});
@@ -8384,13 +8400,15 @@ int main(int argc, char** argv) {
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --draft bogus is rejected");
 
-        // Unsupported LoRA & language-guard options must fail fast (while off/0/none/false remain allowed)
+        // Unsupported LoRA & hard language-guard options must fail fast; Issue #82 gracefully degrades
+        // --lang-guard auto / --lang-profile on primary mistral5 with a warning, while off/0/none/false remain allowed.
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lora", "adapter.gguf"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 rejects active --lora");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-guard", "force-en"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects active --lang-guard");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"lang-profile", "en"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects active --lang-profile");
+                      "PASS 59: mistral5 rejects active --lang-guard force");
+        const auto c_lg_auto = vx::mistral5::parse_mistral5_config(
+            {{"lang-guard", "auto"}, {"lang-profile", "en"}}, 4, 8192, 3, nullptr, false);
+        check(c_lg_auto.max_requests == 4, "PASS 59: mistral5 gracefully degrades --lang-guard auto and --lang-profile");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ban-mask", "b.txt"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 rejects active --ban-mask");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"ko-en-penalty", "on"}}, 4, 8192, 3, nullptr, false); },
@@ -8824,7 +8842,10 @@ int main(int argc, char** argv) {
         const auto c_mm = vx::gemma4::parse_gemma4_config({{"mmproj", "mm.gguf"}, {"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
         check(c_mm.kv_ram, "PASS 61: gemma4 accepts --mmproj and --kv-ram");
         expect_g4_reject({{"lora", "l.gguf"}}, "PASS 61: gemma4 rejects --lora");
-        expect_g4_reject({{"lang-guard", "auto"}}, "PASS 61: gemma4 rejects --lang-guard");
+        const auto c_g4_lg = vx::gemma4::parse_gemma4_config(
+            {{"lang-guard", "auto"}, {"lang-profile", "en"}}, 1, 8192, 15, nullptr, false);
+        check(c_g4_lg.max_requests == 1, "PASS 61: gemma4 gracefully degrades --lang-guard auto and --lang-profile");
+        expect_g4_reject({{"lang-guard", "force"}}, "PASS 61: gemma4 rejects --lang-guard force");
         expect_g4_reject({{"ko-en-penalty", "on"}}, "PASS 61: gemma4 rejects --ko-en-penalty");
       }
 #endif

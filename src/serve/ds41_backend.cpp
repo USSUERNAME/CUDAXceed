@@ -727,7 +727,9 @@ class Ds41Backend final : public Backend {
     }
     const int req_chunk = has_opt(eff_opt, "chunk-max")
                               ? std::clamp(cli::parse_strict_int(get_opt(eff_opt, "chunk-max"), "--chunk-max"), 64, 4096)
-                              : 512;
+                              : (has_opt(eff_opt, "chunk")
+                                     ? std::clamp(cli::parse_strict_int(get_opt(eff_opt, "chunk"), "--chunk"), 64, 4096)
+                                     : 512);
 
     ds41::PipelineConfig pcfg;
     pcfg.l_begin = 0;

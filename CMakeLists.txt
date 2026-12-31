@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.1.3 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.2.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / TuringXceed / AmpereXceed / AdaXceed / HopperXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -1057,6 +1057,21 @@ add_executable(vx-offload-spec-policy-fixture tests/offload_spec_policy_fixture.
 target_include_directories(vx-offload-spec-policy-fixture PRIVATE src)
 add_test(NAME vx-offload-spec-policy-fixture COMMAND vx-offload-spec-policy-fixture)
 set_tests_properties(vx-offload-spec-policy-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-cpu-lane-cache-fixture tests/cpu_lane_cache_fixture.cpp)
+target_include_directories(vx-cpu-lane-cache-fixture PRIVATE src)
+target_link_libraries(vx-cpu-lane-cache-fixture PRIVATE vxhost)
+add_test(NAME vx-cpu-lane-cache-fixture COMMAND vx-cpu-lane-cache-fixture)
+set_tests_properties(vx-cpu-lane-cache-fixture PROPERTIES TIMEOUT 30)
+
+if(VX_CUDA)
+  add_executable(vx-green-ctx-fixture tests/green_ctx_fixture.cu)
+  target_include_directories(vx-green-ctx-fixture PRIVATE src)
+  target_compile_definitions(vx-green-ctx-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-green-ctx-fixture PRIVATE CUDA::cudart_static)
+  add_test(NAME vx-green-ctx-fixture COMMAND vx-green-ctx-fixture)
+  set_tests_properties(vx-green-ctx-fixture PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)

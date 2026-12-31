@@ -82,6 +82,7 @@ struct BackendInfo {
   int32_t image_token_id = -1;     // token id for image placeholder spans (e.g. 129264 for DS4.1)
   std::string image_placeholder;   // literal placeholder token text emitted by chat template (e.g. "<｜deepseek_image｜>")
   bool supports_ko_en_penalty = true;  // false on backends that do not implement soft EN prose penalty (e.g. mistral5)
+  bool supports_lang_guard = true;     // false on backends that do not implement foreign-script lang-guard (primary mistral5, gemma4)
 };
 
 // Decoded raw image bytes supplied by an HTTP multimodal request (OpenAI image_url data URI, Anthropic base64, Ollama images).
