@@ -1483,8 +1483,10 @@ __global__ void __launch_bounds__(256, 2) k_hxq_wgmma_s8_sm90(
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n\twgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 
-    const float* a_sc_blk = a_scales + static_cast<size_t>(blk) * static_cast<size_t>(M);
-    const float* b_sc_blk = b_scales + static_cast<size_t>(blk) * static_cast<size_t>(N);
+    const int eff_a_stride = (a_sc_stride > 0) ? a_sc_stride : M;
+    const int eff_b_stride = (b_sc_stride > 0) ? b_sc_stride : N;
+    const float* a_sc_blk = a_scales + static_cast<size_t>(blk) * static_cast<size_t>(eff_a_stride);
+    const float* b_sc_blk = b_scales + static_cast<size_t>(blk) * static_cast<size_t>(eff_b_stride);
     const int gm0 = m0 + r0_in_cta;
     const int gm1 = m0 + r1_in_cta;
     const float sa0 = (gm0 < M) ? __ldg(a_sc_blk + gm0) : 0.0f;
