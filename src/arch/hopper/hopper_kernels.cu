@@ -758,6 +758,10 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
   int8_t* d_w_s8 = reinterpret_cast<int8_t*>(strip.ptr);
 
   for (int row_off = 0; row_off < N; row_off += max_rows) {
+    auto fail_strip = [&]() -> bool {
+      if (row_off == 0) (void)cudaGetLastError();
+      return false;
+    };
     const int n_strip = std::min(max_rows, N - row_off);
     const int nt_off = row_off >> 4;
     const int nt_strip = n_strip >> 4;
@@ -785,15 +789,15 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
       VX_HOP_FQ2_UP(FQ5P5)
       VX_HOP_FQ2_UP(FQ6)
 #undef VX_HOP_FQ2_UP
-      default: return false;
+      default: return fail_strip();
     }
-    if (!up_ok) return false;
+    if (!up_ok) return fail_strip();
 
     HopperTensorMap tmap_b{};
     if (!tma_encode_tiled_2d(tmap_b, d_w_s8, HopperTmaDataType::Uint8,
                              static_cast<uint64_t>(K), static_cast<uint64_t>(n_strip), static_cast<uint64_t>(K),
                              128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
-      return false;
+      return fail_strip();
     }
 
     const auto gplan256 = plan_hopper_persistent_gemm_bn256(R, n_strip, K, tel.sm_count, env);
@@ -813,7 +817,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -823,7 +827,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     } else if (v2_mode >= 1) {
@@ -839,7 +843,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -849,7 +853,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     } else {
@@ -866,7 +870,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -876,7 +880,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     }

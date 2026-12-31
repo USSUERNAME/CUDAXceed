@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Container image tag (e.g. v1.1.2)'
+        description: 'Container image tag (e.g. v1.1.3)'
         required: true
-        default: 'v1.1.2'
+        default: 'v1.1.3'
         type: string
       push_latest:
         description: 'Also update the :latest tag'

@@ -1410,6 +1410,7 @@ struct Tp2GraphKey {
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
   uint8_t skip_lm_head = 0;
+  uint8_t xq_kv_bucket = 0;
   bool operator==(const Tp2GraphKey& o) const = default;
 };
 
@@ -4428,6 +4429,12 @@ struct GgufTpState {
                     int kv_slot_id = 0,
                     bool force_capture_taps = false) {
     const bool is_batch_decode = (h_batch_slot_ids != nullptr);
+    int max_batch_pos = 0;
+    if (is_batch_decode && h_positions != nullptr) {
+      for (int i = 0; i < M; ++i) {
+        if (h_positions[i] > max_batch_pos) max_batch_pos = h_positions[i];
+      }
+    }
     const bool init_mu_this_step =
         (kv_xq_bits > 0) && (!is_batch_decode) && (prefix_before == 0) &&
         (kv_slot_id >= 0) && (kv_slot_id < num_slots) &&
@@ -4467,6 +4474,11 @@ struct GgufTpState {
     gkey.has_taps = allow_taps ? 1 : 0;
     gkey.vtq_gpu_embd = gpu_vtq_deq_global ? 1 : 0;
     gkey.skip_lm_head = skip_lm_head ? 1 : 0;
+    gkey.xq_kv_bucket = (is_batch_decode && kv_xq_bits > 0)
+                            ? static_cast<uint8_t>((max_batch_pos < 256) ? 0
+                                                   : ((max_batch_pos < 512) ? 1
+                                                      : ((max_batch_pos < 1024) ? 2 : 3)))
+                            : 0u;
 
     // Decide graph action ONCE before parallel launch so ALL `world` ranks ALWAYS take the identical path!
     enum class GraphAction { Eager, Replay, CaptureAndLaunch };
@@ -4853,8 +4865,8 @@ struct GgufTpState {
                 (slot_tok_off > 0ull) ? (rt.d_v_unit + slot_tok_off * static_cast<size_t>(xq_n_sub))
                                       : rt.d_v_unit;
             if (init_mu_this_step) {
-              kern::gpu::k_xq_kv2_compute_head_means<<<static_cast<unsigned>(xq_n_sub), 128, 0, rs.compute_stream>>>(
-                  rs.d_kv_f16_k_tmp, rs.d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
+              kern::gpu::launch_xq_kv2_compute_head_means(
+                  rs.compute_stream, rs.d_kv_f16_k_tmp, rs.d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
             }
             kern::gpu::launch_xq_kv2_quantize_write(
                 rs.compute_stream, kv_xq_bits,
@@ -4883,7 +4895,7 @@ struct GgufTpState {
                     : d_layer_slots;
             void* xq_scratch = nullptr;
             size_t xq_scratch_bytes = 0;
-            if (!is_batch_decode && rs.d_gate_buf != nullptr && rs.gate_up_slab_bytes > 0) {
+            if (rs.d_gate_buf != nullptr && rs.gate_up_slab_bytes > 0) {
               const size_t gate_used_b =
                   (packed_qkvg && ls.has_attn_gate)
                       ? (((static_cast<size_t>(M) * static_cast<size_t>(rt.qkvg_rows_local) * sizeof(float)) + 255ull) & ~size_t(255))
@@ -4899,12 +4911,12 @@ struct GgufTpState {
                   static_cast<const uint8_t*>(rt.d_k_cache), rt.d_k_qjl5,
                   static_cast<const uint8_t*>(rt.d_v_cache), rt.d_v_unit,
                   rt.d_xq_kv_mu_k, rt.d_xq_kv_mu_v,
-                  nullptr, nullptr, M, 0,
+                  nullptr, nullptr, M, max_batch_pos,
                   rt.n_head_local, rt.n_head_kv_local,
                   ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                   eff_d_positions, nullptr, nullptr, rs.d_attn_out,
                   layer_pt, layer_pt_stride, nullptr, nullptr, layer_slot_stride,
-                  /*force_scalar=*/false, ls.head_dim, nullptr, 0, eff_d_batch_slots, 0);
+                  /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes, eff_d_batch_slots, 0);
             } else if (M == 1 && ls.head_dim == 128) {
               const bool fuse_m1_rot =
                   can_fuse_attn_vtq && (rt.q_local % 128 == 0);

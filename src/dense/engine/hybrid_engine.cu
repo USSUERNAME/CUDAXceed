@@ -4401,15 +4401,13 @@ struct GgufEngineImpl {
             layer_v_unit += row_off * static_cast<size_t>(xq_n_sub);
           }
           if (init_mu_this_step) {
-            kern::gpu::k_xq_kv2_compute_head_means<<<static_cast<unsigned>(xq_n_sub), 128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
+            kern::gpu::launch_xq_kv2_compute_head_means(
+                compute_stream, d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
           } else if (init_mu_batch) {
             const kern::gpu::BatchSeqDesc* d_mu_seqs = ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob;
             const int mu_slot_stride = ls.is_sliding ? uniform_swa_slot_stride : uniform_glob_slot_stride;
-            kern::gpu::k_xq_kv2_compute_head_means_batch<<<
-                dim3(static_cast<unsigned>(xq_n_sub), static_cast<unsigned>(batch_args->n_seqs)),
-                128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, xq_n_sub,
+            kern::gpu::launch_xq_kv2_compute_head_means_batch(
+                compute_stream, d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, xq_n_sub,
                 mu_slot_stride, use_paged_kv, rt.d_xq_kv_mu_k, rt.d_xq_kv_mu_v);
           }
           const kern::gpu::BatchSeqDesc* d_xq_seqs =
@@ -4432,7 +4430,7 @@ struct GgufEngineImpl {
           pt0();
           void* xq_scratch = nullptr;
           size_t xq_scratch_bytes = 0;
-          if (batch_args == nullptr && d_gate_buf != nullptr && gate_up_slab_bytes > 0) {
+          if (d_gate_buf != nullptr && gate_up_slab_bytes > 0) {
             const size_t gate_used_b =
                 (packed_qkvg && ls.has_attn_gate)
                     ? (((static_cast<size_t>(M) * static_cast<size_t>(rt.qkvg_rows) * sizeof(float)) + 255ull) & ~size_t(255))
@@ -4454,7 +4452,10 @@ struct GgufEngineImpl {
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_layer_slots, eff_d_tree_mask, d_attn_out,
                 d_layer_bt_batch, bt_stride_batch, nullptr, nullptr, xq_slot_stride,
-                /*force_scalar=*/false, ls.head_dim);
+                /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes,
+                /*d_batch_slot_ids=*/nullptr, /*single_slot_id=*/0,
+                ls.is_sliding ? batch_args->h_seqs_swa : batch_args->h_seqs_glob,
+                batch_args->n_seqs, batch_args->max_seq_toks);
           } else if (can_xq_m1_32w) {
             const bool need_xq = can_fuse_xq_fa_rot_m1 && !skip_int8_xq_for_sp();
             kern::gpu::launch_flash_attention_xq_kv2_rot128_m1(
@@ -5310,6 +5311,14 @@ struct GgufEngineImpl {
               M, batch_args->n_seqs, batch_args->max_seq_toks, batch_args->max_prefix_len,
               ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window);
           split_sig ^= (static_cast<uint64_t>(ns) + 1ULL) *
+                       (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
+        } else if (batch_args != nullptr && kv_xq_bits > 0) {
+          const int eff_h =
+              (ls.is_sliding && ls.sliding_window > 0 && batch_args->max_prefix_len > ls.sliding_window)
+                  ? ls.sliding_window
+                  : batch_args->max_prefix_len;
+          const int xq_bkt = (eff_h < 256) ? 0 : ((eff_h < 512) ? 1 : ((eff_h < 1024) ? 2 : 3));
+          split_sig ^= (static_cast<uint64_t>(xq_bkt) + 1ULL) *
                        (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
         }
       }
@@ -7529,6 +7538,8 @@ class GgufEngineBackend final : public EngineBackend {
     bargs.max_prefix_len = max_prefix_len;
     bargs.d_seqs_swa = impl_->d_batch_seqs_swa;
     bargs.d_seqs_glob = impl_->d_batch_seqs_glob;
+    bargs.h_seqs_swa = impl_->h_batch_seqs_swa_pin;
+    bargs.h_seqs_glob = impl_->h_batch_seqs_glob_pin;
     bargs.d_tok_seq_id = impl_->d_tok_seq_id;
     bargs.d_bt_swa = impl_->use_paged_kv ? impl_->d_block_tables_swa : nullptr;
     bargs.d_bt_glob = impl_->use_paged_kv ? impl_->d_block_tables_glob : nullptr;
